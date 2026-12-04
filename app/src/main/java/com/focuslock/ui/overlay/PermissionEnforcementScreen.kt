@@ -22,7 +22,7 @@ import com.focuslock.ui.components.PrimaryButton
 @Composable
 fun PermissionEnforcementScreen(
     showAutostartOption: Boolean,
-    onEnableAccessibility: () -> Unit,
+    onRepairPermissions: () -> Unit,
     onEnableAutostart: () -> Unit
 ) {
     Column(
@@ -48,13 +48,13 @@ fun PermissionEnforcementScreen(
             textAlign = TextAlign.Center
         )
         Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_xxl)))
-        
+
         PrimaryButton(
             label = stringResource(R.string.enforcement_overlay_enable),
-            onClick = onEnableAccessibility,
+            onClick = onRepairPermissions,
             modifier = Modifier.padding(bottom = dimensionResource(R.dimen.spacing_lg))
         )
-        
+
         if (showAutostartOption) {
             PrimaryButton(
                 label = stringResource(R.string.enforcement_overlay_autostart),
