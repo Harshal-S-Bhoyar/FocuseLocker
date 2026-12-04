@@ -131,7 +131,7 @@ class VpnPacketLoopSafeSearchTest {
     @Test
     fun `google search A query receives SafeSearch VIP with original question and capped TTL`() = runBlocking {
         val seenQueries = mutableListOf<String>()
-        val okHttpClient = mockk<OkHttpClient>()
+        val okHttpClient = mockk<OkHttpClient>(relaxed = true)
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         every { okHttpClient.newCall(capture(reqSlot)) } returns mockCall
@@ -217,7 +217,7 @@ class VpnPacketLoopSafeSearchTest {
 
     @Test
     fun `QTYPE 65 HTTPS returns NODATA and VIP DoH error returns SERVFAIL`() = runBlocking {
-        val okHttpClient = mockk<OkHttpClient>()
+        val okHttpClient = mockk<OkHttpClient>(relaxed = true)
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         every { okHttpClient.newCall(capture(reqSlot)) } returns mockCall
@@ -271,7 +271,7 @@ class VpnPacketLoopSafeSearchTest {
     @Test
     fun `cache isolates safeSearch active vs inactive and caps forwarded wire TTL at 60s`() = runBlocking {
         var safeSearchFlag = true
-        val okHttpClient = mockk<OkHttpClient>()
+        val okHttpClient = mockk<OkHttpClient>(relaxed = true)
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         every { okHttpClient.newCall(capture(reqSlot)) } returns mockCall
@@ -335,7 +335,7 @@ class VpnPacketLoopSafeSearchTest {
 
     @Test
     fun `upstream SERVFAIL rcode becomes SERVFAIL not NODATA`() = runBlocking {
-        val okHttpClient = mockk<OkHttpClient>()
+        val okHttpClient = mockk<OkHttpClient>(relaxed = true)
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         every { okHttpClient.newCall(capture(reqSlot)) } returns mockCall
@@ -390,7 +390,7 @@ class VpnPacketLoopSafeSearchTest {
     fun `mid-flight SafeSearch activation delivers unchanged host reply and rewrites search host`() = runBlocking {
         var safeSearchFlag = false
         val seenQueries = mutableListOf<String>()
-        val okHttpClient = mockk<OkHttpClient>()
+        val okHttpClient = mockk<OkHttpClient>(relaxed = true)
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         every { okHttpClient.newCall(capture(reqSlot)) } returns mockCall
@@ -465,7 +465,7 @@ class VpnPacketLoopSafeSearchTest {
     @Test
     fun `cache hit still notifies the SmartScan consumer`() = runBlocking {
         val forwarded = java.util.concurrent.CopyOnWriteArrayList<Pair<String, Int>>()
-        val okHttpClient = mockk<OkHttpClient>()
+        val okHttpClient = mockk<OkHttpClient>(relaxed = true)
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         every { okHttpClient.newCall(capture(reqSlot)) } returns mockCall
@@ -527,7 +527,7 @@ class VpnPacketLoopSafeSearchTest {
 
     @Test
     fun `safe search CNAME hop exhaustion returns SERVFAIL`() = runBlocking {
-        val okHttpClient = mockk<OkHttpClient>()
+        val okHttpClient = mockk<OkHttpClient>(relaxed = true)
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         every { okHttpClient.newCall(capture(reqSlot)) } returns mockCall
@@ -589,7 +589,7 @@ class VpnPacketLoopSafeSearchTest {
     fun `DoH reply for a host blocked mid-flight returns NXDOMAIN and skips forwarding`() = runBlocking {
         val blocked = java.util.concurrent.atomic.AtomicBoolean(false)
         val forwarded = java.util.concurrent.CopyOnWriteArrayList<Pair<String, Int>>()
-        val okHttpClient = mockk<OkHttpClient>()
+        val okHttpClient = mockk<OkHttpClient>(relaxed = true)
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         every { okHttpClient.newCall(capture(reqSlot)) } returns mockCall
@@ -651,7 +651,7 @@ class VpnPacketLoopSafeSearchTest {
 
     @Test
     fun `safe search preserves zero TTL and does not cache it`() = runBlocking {
-        val okHttpClient = mockk<OkHttpClient>()
+        val okHttpClient = mockk<OkHttpClient>(relaxed = true)
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         every { okHttpClient.newCall(capture(reqSlot)) } returns mockCall
@@ -720,7 +720,7 @@ class VpnPacketLoopSafeSearchTest {
 
     @Test
     fun `truncated VIP answer returns SERVFAIL`() = runBlocking {
-        val okHttpClient = mockk<OkHttpClient>()
+        val okHttpClient = mockk<OkHttpClient>(relaxed = true)
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         every { okHttpClient.newCall(capture(reqSlot)) } returns mockCall
@@ -780,7 +780,7 @@ class VpnPacketLoopSafeSearchTest {
     @Test
     fun `DoH timeout falls back to fallback endpoint then returns SERVFAIL when all fail`() = runBlocking {
         val requestedUrls = mutableListOf<String>()
-        val okHttpClient = mockk<OkHttpClient>()
+        val okHttpClient = mockk<OkHttpClient>(relaxed = true)
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         every { okHttpClient.newCall(capture(reqSlot)) } answers {
@@ -837,7 +837,7 @@ class VpnPacketLoopSafeSearchTest {
     @Test
     fun `safe search rechecks blocklist mid-flight and returns NXDOMAIN`() = runBlocking {
         val blocked = java.util.concurrent.atomic.AtomicBoolean(false)
-        val okHttpClient = mockk<OkHttpClient>()
+        val okHttpClient = mockk<OkHttpClient>(relaxed = true)
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         every { okHttpClient.newCall(capture(reqSlot)) } returns mockCall
@@ -880,7 +880,7 @@ class VpnPacketLoopSafeSearchTest {
 
     @Test
     fun `unterminated CNAME in readDnsName fails decoding with SERVFAIL and CNAME TTL caps synthesized TTL`() = runBlocking {
-        val okHttpClient = mockk<OkHttpClient>()
+        val okHttpClient = mockk<OkHttpClient>(relaxed = true)
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         var mode = "malformed_cname"
@@ -944,7 +944,7 @@ class VpnPacketLoopSafeSearchTest {
     @Test
     fun `mismatched question and SERVFAIL continue to fallback while NXDOMAIN stays terminal`() = runBlocking {
         val requestedUrls = mutableListOf<String>()
-        val okHttpClient = mockk<OkHttpClient>()
+        val okHttpClient = mockk<OkHttpClient>(relaxed = true)
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         every { okHttpClient.newCall(capture(reqSlot)) } answers {

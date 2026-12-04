@@ -63,6 +63,7 @@ class VpnPacketLoopIntegrationTest {
         pfdServer = sockets[1]
 
         okHttpClient = mockk()
+        every { okHttpClient.followSslRedirects } returns false
         val mockBuilder = mockk<OkHttpClient.Builder>(relaxed = true)
         every { okHttpClient.newBuilder() } returns mockBuilder
         every { mockBuilder.build() } returns okHttpClient
@@ -71,7 +72,6 @@ class VpnPacketLoopIntegrationTest {
 
 
         vpnPacketLoop = VpnPacketLoop(
-            vpnService = mockk(relaxed = true),
             vpnInterface = pfdServer,
             dnsConfig = dnsConfig,
             okHttpClient = okHttpClient,
@@ -155,7 +155,7 @@ class VpnPacketLoopIntegrationTest {
             .protocol(Protocol.HTTP_1_1)
             .code(200)
             .message("OK")
-            .body("dummy-dns-response".toResponseBody("application/dns-message".toMediaTypeOrNull()))
+            .body(hexStringToByteArray("12348180000100000000000007616c6c6f77656403636f6d0000010001").toResponseBody("application/dns-message".toMediaTypeOrNull()))
             .build()
 
         every { okHttpClient.newCall(any()) } returns mockCall
@@ -200,7 +200,7 @@ class VpnPacketLoopIntegrationTest {
             .protocol(Protocol.HTTP_1_1)
             .code(200)
             .message("OK")
-            .body("dummy-dns-response".toResponseBody("application/dns-message".toMediaTypeOrNull()))
+            .body(hexStringToByteArray("12348180000100000000000007616c6c6f77656403636f6d0000010001").toResponseBody("application/dns-message".toMediaTypeOrNull()))
             .build()
         every { okHttpClient.newCall(any()) } returns mockCall
         every { mockCall.execute() } returns mockResponse
