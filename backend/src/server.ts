@@ -1,9 +1,7 @@
 import app from "./app";
-import dotenv from "dotenv";
+import { config } from "./config/unifiedConfig";
 
-dotenv.config();
-
-const PORT = process.env.PORT || 3000;
+const PORT = config.server.port;
 
 app.listen(PORT as number, "0.0.0.0", () => {
   console.log(`Local development server listening on port ${PORT} at 0.0.0.0`);
