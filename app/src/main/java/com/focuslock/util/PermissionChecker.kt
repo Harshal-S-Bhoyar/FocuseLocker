@@ -1,55 +1,112 @@
 package com.focuslock.util
+
 import android.Manifest
-import kotlinx.coroutines.delay
-import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.Activity
+import android.app.AppOpsManager
 import android.app.admin.DevicePolicyManager
+import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.PowerManager
+import android.os.Process
 import android.provider.Settings
-import android.view.accessibility.AccessibilityManager
 import androidx.core.content.ContextCompat
-import com.focuslock.service.accessibility.FocusAccessibilityService
 import com.focuslock.service.admin.FocusDeviceAdminReceiver
 
 /**
- * Stateless utility — checks real-time permission state.
- * Called from PermissionSetupViewModel only. No logic in composables.
+ * Stateless utility — checks real-time permission and network state.
+ * Called from ViewModels, Services, and Workers only. No logic in composables.
  */
 object PermissionChecker {
 
-    fun isAccessibilityServiceEnabled(context: Context): Boolean {
-        val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
-        val running = am.getEnabledAccessibilityServiceList(
-            AccessibilityServiceInfo.FEEDBACK_ALL_MASK
-        ).any {
-            it.resolveInfo?.serviceInfo?.packageName == context.packageName
+    fun isUsageAccessGranted(context: Context): Boolean {
+        val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager
+            ?: return false
+        val uid = Process.myUid()
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, uid, context.packageName)
+        } else {
+            @Suppress("DEPRECATION")
+            appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, uid, context.packageName)
         }
-        if (running) return true
-        // Fallback: Secure settings string. Some OEM skins lag or empty the manager
-        // list after the user enables the service, while the committed setting is current.
-        val flat = Settings.Secure.getString(
-            context.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ) ?: return false
-        val target = ComponentName(context, FocusAccessibilityService::class.java)
-        return flat.split(':').any { entry ->
-            val component = ComponentName.unflattenFromString(entry) ?: return@any false
-            if (component.packageName != target.packageName) return@any false
-            normalizeClassName(component.packageName, component.className) == target.className
+        if (mode == AppOpsManager.MODE_ALLOWED) {
+            return true
+        }
+        if (mode == AppOpsManager.MODE_DEFAULT) {
+            return ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.PACKAGE_USAGE_STATS
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+        return false
+    }
+
+    fun openUsageAccessSettings(context: Context) {
+        val packageIntent = Intent(
+            Settings.ACTION_USAGE_ACCESS_SETTINGS,
+            Uri.parse("package:${context.packageName}")
+        ).apply {
+            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(packageIntent)
+        } catch (_: ActivityNotFoundException) {
+            val fallbackIntent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                context.startActivity(fallbackIntent)
+            } catch (_: ActivityNotFoundException) {
+                // Ignore if device has no Usage Access settings screen
+            }
         }
     }
 
-    private fun normalizeClassName(pkg: String, cls: String): String = when {
-        cls.startsWith(".") -> pkg + cls
-        "." !in cls -> "$pkg.$cls"
-        else -> cls
+    fun isPrivateDnsActive(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return false
+        }
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        @Suppress("DEPRECATION")
+        val networks = cm.allNetworks
+        for (network in networks) {
+            val caps = cm.getNetworkCapabilities(network) ?: continue
+            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            val isNotVpn = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            if (hasInternet && isNotVpn) {
+                val linkProps = cm.getLinkProperties(network)
+                if (linkProps?.isPrivateDnsActive == true) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
-
+    fun openPrivateDnsSettings(context: Context) {
+        val wirelessIntent = Intent(Settings.ACTION_WIRELESS_SETTINGS).apply {
+            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(wirelessIntent)
+        } catch (_: ActivityNotFoundException) {
+            val fallbackIntent = Intent(Settings.ACTION_SETTINGS).apply {
+                if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                context.startActivity(fallbackIntent)
+            } catch (_: ActivityNotFoundException) {
+                // Ignore if Settings activity unavailable
+            }
+        }
+    }
 
     fun isDeviceAdminEnabled(context: Context): Boolean {
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
@@ -68,10 +125,16 @@ object PermissionChecker {
 
     /**
      * VPN permission is checked by attempting to prepare — returns null if already granted.
-     * We can't check this without an Activity context, so we track it in AppSettings instead.
      */
     fun isVpnPermissionGranted(context: Context): Boolean {
         return VpnService.prepare(context) == null
+    }
+
+    fun areAllCriticalPermissionsGranted(context: Context): Boolean {
+        return isUsageAccessGranted(context) &&
+            isOverlayPermissionGranted(context) &&
+            isDeviceAdminEnabled(context) &&
+            isVpnPermissionGranted(context)
     }
 
     fun isNotificationPermissionGranted(context: Context): Boolean {
@@ -81,6 +144,4 @@ object PermissionChecker {
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
     }
-
-
 }

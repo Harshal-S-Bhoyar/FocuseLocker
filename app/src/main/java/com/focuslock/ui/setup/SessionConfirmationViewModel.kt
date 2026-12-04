@@ -90,7 +90,7 @@ class SessionConfirmationViewModel @Inject constructor(
                 return@launch
             }
 
-            // This starts the VPN, accessibility tracking, and timer
+            // Starts the VPN, usage-access monitoring, and session timer
             when (val result = activateSessionUseCase(durationMillis)) {
                 is ActivationResult.Activated,
                 is ActivationResult.AlreadyActive -> _activationState.value = ActivationState.Success
