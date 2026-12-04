@@ -9,6 +9,7 @@ import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import com.focuslock.data.repository.ScheduleRepository
 import com.focuslock.data.worker.ScheduleAlarmScheduler
+import com.focuslock.data.worker.WorkScheduler
 import com.focuslock.worker.ScheduleCheckWorker
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
@@ -29,7 +30,6 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
 
     companion object {
         const val ACTION_WINDOW_START = "com.focuslock.action.SCHEDULE_WINDOW_START"
-        private const val ALARM_CHECK_WORK = "schedule_alarm_check"
         private const val TAG = "RCV_SCHEDULE_ALARM"
     }
 
@@ -52,7 +52,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                     return@launch
                 }
                 WorkManager.getInstance(context).enqueueUniqueWork(
-                    ALARM_CHECK_WORK,
+                    WorkScheduler.SCHEDULE_ALARM_CHECK_WORK_NAME,
                     ExistingWorkPolicy.REPLACE,
                     OneTimeWorkRequestBuilder<ScheduleCheckWorker>()
                         .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)

@@ -2,6 +2,7 @@ package com.focuslock.ui.onboarding
 
 import android.Manifest
 import android.app.admin.DevicePolicyManager
+import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
@@ -24,7 +25,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Warning
-import com.focuslock.ui.components.PrimaryButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -46,6 +46,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.focuslock.R
 import com.focuslock.service.admin.FocusDeviceAdminReceiver
+import com.focuslock.ui.components.PrimaryButton
 import com.focuslock.util.OemAutostartHelper
 import com.focuslock.util.OemBatteryOptimizationHelper
 
@@ -57,7 +58,6 @@ fun PermissionSetupScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
-    // Refresh permissions every time we return to this screen using Lifecycle ON_RESUME
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -76,47 +76,46 @@ fun PermissionSetupScreen(
         }
     }
 
-    // Launchers for system settings screens
-    val accessibilityLauncher = rememberLauncherForActivityResult(
+    val usageAccessLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) { 
-        viewModel.refreshPermissions() 
+    ) {
+        viewModel.refreshPermissions()
         viewModel.refreshPermissionsDelayed()
     }
 
     val deviceAdminLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) { 
-        viewModel.refreshPermissions() 
+    ) {
+        viewModel.refreshPermissions()
         viewModel.refreshPermissionsDelayed()
     }
 
     val overlayLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) { 
-        viewModel.refreshPermissions() 
+    ) {
+        viewModel.refreshPermissions()
         viewModel.refreshPermissionsDelayed()
     }
 
     val batteryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) { 
+    ) {
         viewModel.onBatteryOptimizationGranted()
-        viewModel.refreshPermissions() 
+        viewModel.refreshPermissions()
         viewModel.refreshPermissionsDelayed()
     }
 
     val vpnLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) { 
-        viewModel.refreshPermissions() 
+    ) {
+        viewModel.refreshPermissions()
         viewModel.refreshPermissionsDelayed()
     }
 
     val notificationLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { 
-        viewModel.refreshPermissions() 
+    ) {
+        viewModel.refreshPermissions()
         viewModel.refreshPermissionsDelayed()
     }
 
@@ -128,8 +127,19 @@ fun PermissionSetupScreen(
 
     PermissionSetupContent(
         permissions = state.permissions,
-        onGrantAccessibility = {
-            accessibilityLauncher.launch(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        onGrantUsageAccess = {
+            try {
+                usageAccessLauncher.launch(
+                    Intent(
+                        Settings.ACTION_USAGE_ACCESS_SETTINGS,
+                        Uri.parse("package:${context.packageName}")
+                    )
+                )
+            } catch (_: ActivityNotFoundException) {
+                runCatching {
+                    usageAccessLauncher.launch(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                }
+            }
         },
         onGrantDeviceAdmin = {
             val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
@@ -160,13 +170,16 @@ fun PermissionSetupScreen(
                     batteryLauncher.launch(intent)
                     success = true
                     break
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     continue
                 }
             }
             if (!success) {
-                 val appSettingsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-                 batteryLauncher.launch(appSettingsIntent)
+                val appSettingsIntent = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${context.packageName}")
+                )
+                batteryLauncher.launch(appSettingsIntent)
             }
         },
         onGrantVpn = {
@@ -195,8 +208,11 @@ fun PermissionSetupScreen(
                 }
             }
             if (!success) {
-                 val appSettingsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-                 autostartLauncher.launch(appSettingsIntent)
+                val appSettingsIntent = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${context.packageName}")
+                )
+                autostartLauncher.launch(appSettingsIntent)
             }
         },
         hasAutostartIntent = OemAutostartHelper.getAutostartIntentsList(context).isNotEmpty(),
@@ -207,7 +223,7 @@ fun PermissionSetupScreen(
 @Composable
 private fun PermissionSetupContent(
     permissions: PermissionState,
-    onGrantAccessibility: () -> Unit,
+    onGrantUsageAccess: () -> Unit,
     onGrantDeviceAdmin: () -> Unit,
     onGrantOverlay: () -> Unit,
     onGrantBattery: () -> Unit,
@@ -241,13 +257,12 @@ private fun PermissionSetupContent(
 
         Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_sm)))
 
-        // Critical permissions
         PermissionRow(
-            title = stringResource(R.string.permission_accessibility_title),
-            description = stringResource(R.string.permission_accessibility_description),
+            title = stringResource(R.string.permission_usage_stats_title),
+            description = stringResource(R.string.permission_usage_stats_description),
             isCritical = true,
-            isGranted = permissions.accessibilityGranted,
-            onGrant = onGrantAccessibility
+            isGranted = permissions.usageStatsGranted,
+            onGrant = onGrantUsageAccess
         )
 
         PermissionRow(
@@ -266,7 +281,6 @@ private fun PermissionSetupContent(
             onGrant = onGrantOverlay
         )
 
-        // Optional permissions
         PermissionRow(
             title = stringResource(R.string.permission_battery_title),
             description = stringResource(R.string.permission_battery_description),

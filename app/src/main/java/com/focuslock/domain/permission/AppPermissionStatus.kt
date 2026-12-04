@@ -1,7 +1,7 @@
 package com.focuslock.domain.permission
 
 data class AppPermissionStatus(
-    val accessibilityGranted: Boolean,
+    val usageStatsGranted: Boolean,
     val deviceAdminGranted: Boolean,
     val overlayGranted: Boolean,
     val batteryOptimizationIgnored: Boolean,

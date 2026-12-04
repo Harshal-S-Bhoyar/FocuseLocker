@@ -13,12 +13,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.navigation.compose.rememberNavController
+import com.focuslock.data.repository.SessionRepository
 import com.focuslock.ui.navigation.AppNavigation
 import com.focuslock.ui.navigation.Screen
+import com.focuslock.ui.overlay.PermissionRepairActivity
 import com.focuslock.ui.theme.FocusLockTheme
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
-import com.focuslock.data.repository.SessionRepository
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
@@ -32,7 +33,13 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        _navigateTo.value = resolveNavigationTarget(intent)
+        val target = resolveNavigationTarget(intent)
+        if (target == "permissions_repair") {
+            startActivity(PermissionRepairActivity.createIntent(this))
+            _navigateTo.value = "active_session"
+        } else {
+            _navigateTo.value = target
+        }
 
         setContent {
             FocusLockTheme {
@@ -49,8 +56,6 @@ class MainActivity : ComponentActivity() {
                         else -> Screen.Onboarding.route
                     }
 
-                    // Start destination will be determined by onboarding state in Phase 2.
-                    // For now always start at Onboarding.
                     AppNavigation(
                         navController = navController,
                         startDestination = startDest
@@ -62,7 +67,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        _navigateTo.value = resolveNavigationTarget(intent)
+        val target = resolveNavigationTarget(intent)
+        if (target == "permissions_repair") {
+            startActivity(PermissionRepairActivity.createIntent(this))
+            return
+        }
+        _navigateTo.value = target
     }
 
     private fun resolveNavigationTarget(intent: Intent): String? {

@@ -15,14 +15,18 @@ import com.focuslock.notification.SessionNotificationManager
 import com.focuslock.util.PermissionChecker
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkAll
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -45,6 +49,9 @@ class ScheduleCheckWorkerTest {
     fun setup() {
         context = ApplicationProvider.getApplicationContext()
         scheduleRepository = mockk(relaxed = true)
+        coEvery { scheduleRepository.withScheduleLock(any<suspend () -> Any?>()) } coAnswers {
+            firstArg<suspend () -> Any?>().invoke()
+        }
         activateSessionUseCase = mockk(relaxed = true)
         notificationManager = mockk(relaxed = true)
         scheduleAlarmScheduler = mockk(relaxed = true)
@@ -59,8 +66,10 @@ class ScheduleCheckWorkerTest {
             scheduleAlarmScheduler
         )
         mockkObject(PermissionChecker)
-        every { PermissionChecker.isAccessibilityServiceEnabled(any<Context>()) } returns true
+        every { PermissionChecker.isUsageAccessGranted(any<Context>()) } returns true
         every { PermissionChecker.isOverlayPermissionGranted(any<Context>()) } returns true
+        every { PermissionChecker.isDeviceAdminEnabled(any<Context>()) } returns true
+        every { PermissionChecker.isVpnPermissionGranted(any<Context>()) } returns true
     }
 
     @After
@@ -107,9 +116,16 @@ class ScheduleCheckWorkerTest {
 
         worker.runCheck(monday2100)
 
-        coVerify { activateSessionUseCase.invoke(1020 * 60 * 1000L) }
-        coVerify { scheduleRepository.setLastFiredSchedule(any()) }
-        coVerify { notificationManager.notifyScheduleFired(match { "Monday" in it }) }
+        coVerify(exactly = 2) { scheduleRepository.withScheduleLock(any<suspend () -> Any?>()) }
+        coVerify(exactly = 3) { scheduleRepository.isScheduleEnabledSync() }
+        coVerifyOrder {
+            scheduleRepository.isScheduleEnabledSync()
+            scheduleRepository.withScheduleLock(any<suspend () -> Any?>())
+            scheduleRepository.isScheduleEnabledSync()
+            activateSessionUseCase.invoke(1020 * 60 * 1000L)
+            scheduleRepository.setLastFiredSchedule("0:2026-10-12")
+            notificationManager.notifyScheduleFired(match { "Monday" in it })
+        }
     }
 
     @Test
@@ -191,8 +207,8 @@ class ScheduleCheckWorkerTest {
     }
 
     @Test
-    fun `dead accessibility skips activation records nothing and posts repair notice`() = runBlocking {
-        every { PermissionChecker.isAccessibilityServiceEnabled(any<Context>()) } returns false
+    fun `dead usage access skips activation records nothing and posts repair notice`() = runBlocking {
+        every { PermissionChecker.isUsageAccessGranted(any<Context>()) } returns false
         coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
         coEvery { scheduleRepository.getWindowsSync() } returns listOf(mondayWindow)
         coEvery { activateSessionUseCase.invoke(any()) } returns ActivationResult.Activated(7L, 0L)
@@ -213,8 +229,38 @@ class ScheduleCheckWorkerTest {
     }
 
     @Test
+    fun `dead vpn permission skips activation records nothing and posts repair notice`() = runBlocking {
+        every { PermissionChecker.isVpnPermissionGranted(any<Context>()) } returns false
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+        coEvery { scheduleRepository.getWindowsSync() } returns listOf(mondayWindow)
+        coEvery { activateSessionUseCase.invoke(any()) } returns ActivationResult.Activated(7L, 0L)
+
+        worker.runCheck(monday2100)
+
+        coVerify(exactly = 0) { activateSessionUseCase.invoke(any()) }
+        coVerify(exactly = 0) { scheduleRepository.setLastFiredSchedule(any()) }
+        coVerify(exactly = 0) { notificationManager.notifyScheduleFired(any()) }
+        assertTrue(drainStartedServices().any { it.component?.className == "com.focuslock.service.overlay.PermissionEnforcementService" })
+    }
+
+    @Test
+    fun `dead device admin skips activation records nothing and posts repair notice`() = runBlocking {
+        every { PermissionChecker.isDeviceAdminEnabled(any<Context>()) } returns false
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+        coEvery { scheduleRepository.getWindowsSync() } returns listOf(mondayWindow)
+        coEvery { activateSessionUseCase.invoke(any()) } returns ActivationResult.Activated(7L, 0L)
+
+        worker.runCheck(monday2100)
+
+        coVerify(exactly = 0) { activateSessionUseCase.invoke(any()) }
+        coVerify(exactly = 0) { scheduleRepository.setLastFiredSchedule(any()) }
+        coVerify(exactly = 0) { notificationManager.notifyScheduleFired(any()) }
+        assertTrue(drainStartedServices().any { it.component?.className == "com.focuslock.service.overlay.PermissionEnforcementService" })
+    }
+
+    @Test
     fun `retry fires after permissions repaired`() = runBlocking {
-        every { PermissionChecker.isAccessibilityServiceEnabled(any<Context>()) } returns false
+        every { PermissionChecker.isUsageAccessGranted(any<Context>()) } returns false
         coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
         coEvery { scheduleRepository.getWindowsSync() } returns listOf(mondayWindow)
         coEvery { activateSessionUseCase.invoke(any()) } returns ActivationResult.Activated(7L, 0L)
@@ -224,7 +270,7 @@ class ScheduleCheckWorkerTest {
         coVerify(exactly = 0) { activateSessionUseCase.invoke(any()) }
         coVerify(exactly = 0) { scheduleRepository.setLastFiredSchedule(any()) }
 
-        every { PermissionChecker.isAccessibilityServiceEnabled(any<Context>()) } returns true
+        every { PermissionChecker.isUsageAccessGranted(any<Context>()) } returns true
 
         worker.runCheck(monday2100)
 
@@ -261,7 +307,7 @@ class ScheduleCheckWorkerTest {
 
     @Test
     fun `enforcement started once per occurrence`() = runBlocking {
-        every { PermissionChecker.isAccessibilityServiceEnabled(any<Context>()) } returns false
+        every { PermissionChecker.isUsageAccessGranted(any<Context>()) } returns false
         coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
         coEvery { scheduleRepository.getWindowsSync() } returns listOf(mondayWindow)
 
@@ -283,6 +329,220 @@ class ScheduleCheckWorkerTest {
         org.junit.Assert.assertEquals(
             1, drainStartedServices().count { it.component?.className == "com.focuslock.service.overlay.PermissionEnforcementService" }
         )
+    }
+
+    @Test
+    fun `getForegroundInfo delegates to dedicated schedule check notification`() = runBlocking {
+        val expected = androidx.work.ForegroundInfo(
+            1007,
+            android.app.Notification()
+        )
+        io.mockk.every { notificationManager.getScheduleCheckForegroundInfo() } returns expected
+
+        val info = worker.getForegroundInfo()
+
+        org.junit.Assert.assertEquals(expected, info)
+    }
+
+    @Test
+    fun `runCheck skips activation if schedule was disabled before activation lock`() = runBlocking {
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returnsMany listOf(true, false)
+        coEvery { scheduleRepository.getWindowsSync() } returns listOf(mondayWindow)
+
+        worker.runCheck(monday2100)
+
+        coVerify(exactly = 1) { scheduleRepository.withScheduleLock(any<suspend () -> Any?>()) }
+        coVerifyOrder {
+            scheduleRepository.isScheduleEnabledSync()
+            scheduleRepository.withScheduleLock(any<suspend () -> Any?>())
+            scheduleRepository.isScheduleEnabledSync()
+        }
+        coVerify(exactly = 0) { activateSessionUseCase.invoke(any()) }
+        coVerify(exactly = 0) { scheduleRepository.setLastFiredSchedule(any()) }
+    }
+
+    @Test
+    fun `activation re-checks the enabled flag under the lock before firing`() = runBlocking {
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+        coEvery { scheduleRepository.getWindowsSync() } returns listOf(mondayWindow)
+        coEvery { activateSessionUseCase.invoke(any()) } returns ActivationResult.Activated(11L, 0L)
+
+        worker.runCheck(monday2100)
+
+        coVerify(exactly = 2) { scheduleRepository.withScheduleLock(any<suspend () -> Any?>()) }
+        coVerify(exactly = 3) { scheduleRepository.isScheduleEnabledSync() }
+        coVerifyOrder {
+            scheduleRepository.withScheduleLock(any<suspend () -> Any?>())
+            scheduleRepository.isScheduleEnabledSync()
+            activateSessionUseCase.invoke(any())
+        }
+        coVerify(exactly = 1) { activateSessionUseCase.invoke(any()) }
+        coVerify(exactly = 1) { scheduleRepository.setLastFiredSchedule(any()) }
+    }
+
+    @Test
+    fun `doWork rethrows CancellationException instead of retrying`() = runBlocking {
+        coEvery { scheduleRepository.isScheduleEnabledSync() } throws CancellationException("worker cancelled")
+
+        try {
+            worker.doWork()
+            fail("Expected CancellationException to be rethrown")
+        } catch (_: CancellationException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun `remainingMillis below MIN_DURATION_MILLIS skips activation`() = runBlocking {
+        val window = ScheduleWindowEntity(weekday = 1, startMinutes = 1200, endMinutes = 1320)
+        val almostEnded = LocalDateTime.of(2026, 10, 12, 21, 59, 0, 1_000_000)
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+        coEvery { scheduleRepository.getWindowsSync() } returns listOf(window)
+
+        worker.runCheck(almostEnded)
+
+        coVerify(exactly = 0) { scheduleRepository.getLastFiredSchedule() }
+        coVerify(exactly = 1) { scheduleRepository.withScheduleLock(any<suspend () -> Any?>()) }
+        coVerify(exactly = 0) { activateSessionUseCase.invoke(any()) }
+    }
+
+    @Test
+    fun `remainingMillis equal to MIN_DURATION_MILLIS activates session`() = runBlocking {
+        val window = ScheduleWindowEntity(weekday = 1, startMinutes = 1200, endMinutes = 1320)
+        val exactMinRemaining = LocalDateTime.of(2026, 10, 12, 21, 59, 0)
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+        coEvery { scheduleRepository.getWindowsSync() } returns listOf(window)
+        coEvery { activateSessionUseCase.invoke(any()) } returns ActivationResult.Activated(10L, 0L)
+
+        worker.runCheck(exactMinRemaining)
+
+        coVerify(exactly = 1) { activateSessionUseCase.invoke(ActivateSessionUseCase.MIN_DURATION_MILLIS) }
+    }
+
+    @Test
+    fun `duplicate occurrenceKey skips activation and notification`() = runBlocking {
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+        coEvery { scheduleRepository.getWindowsSync() } returns listOf(mondayWindow)
+        coEvery { scheduleRepository.getLastFiredSchedule() } returns "0:2026-10-12"
+
+        worker.runCheck(monday2100)
+
+        coVerify(exactly = 1) { scheduleRepository.withScheduleLock(any<suspend () -> Any?>()) }
+        coVerify(exactly = 0) { activateSessionUseCase.invoke(any()) }
+        coVerify(exactly = 0) { scheduleRepository.setLastFiredSchedule(any()) }
+        coVerify(exactly = 0) { notificationManager.notifyScheduleFired(any()) }
+    }
+
+    @Test
+    fun `idle permission loss starts enforcement once per day and resets on recovery`() = runBlocking {
+        val idleTime = LocalDateTime.of(2026, 10, 12, 15, 0)
+        every { PermissionChecker.isUsageAccessGranted(any<Context>()) } returns false
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+        coEvery { scheduleRepository.getWindowsSync() } returns listOf(mondayWindow)
+        drainStartedServices()
+
+        worker.runCheck(idleTime)
+        worker.runCheck(idleTime)
+
+        assertEquals(
+            1,
+            drainStartedServices().count { it.component?.className == "com.focuslock.service.overlay.PermissionEnforcementService" }
+        )
+        assertEquals("idle:2026-10-12", ScheduleCheckWorker.lastPermissionEnforcementKey)
+
+        every { PermissionChecker.isUsageAccessGranted(any<Context>()) } returns true
+        worker.runCheck(idleTime)
+
+        assertEquals(
+            0,
+            drainStartedServices().count { it.component?.className == "com.focuslock.service.overlay.PermissionEnforcementService" }
+        )
+        assertNull(ScheduleCheckWorker.lastPermissionEnforcementKey)
+
+        every { PermissionChecker.isUsageAccessGranted(any<Context>()) } returns false
+        worker.runCheck(idleTime)
+
+        assertEquals(
+            1,
+            drainStartedServices().count { it.component?.className == "com.focuslock.service.overlay.PermissionEnforcementService" }
+        )
+        assertEquals("idle:2026-10-12", ScheduleCheckWorker.lastPermissionEnforcementKey)
+    }
+
+    @Test
+    fun `runCheck skips activation while schedule unlock cooldown or emergency bypass is active`() = runBlocking {
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+        coEvery { scheduleRepository.getWindowsSync() } returns listOf(mondayWindow)
+        coEvery { scheduleRepository.getScheduleUnlockCooldownEndsAtSync() } returns (System.currentTimeMillis() + 60_000L)
+
+        worker.runCheck(monday2100)
+
+        coVerify(exactly = 0) { activateSessionUseCase.invoke(any()) }
+    }
+
+    @Test
+    fun `doWork retries when activateSessionUseCase returns Failed`() = runBlocking {
+        val now = LocalDateTime.now()
+        val alwaysWindow = ScheduleWindowEntity(
+            id = 99L,
+            weekday = now.dayOfWeek.value,
+            startMinutes = 0,
+            endMinutes = 1439
+        )
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+        coEvery { scheduleRepository.getWindowsSync() } returns listOf(alwaysWindow)
+        coEvery { scheduleRepository.getScheduleUnlockCooldownEndsAtSync() } returns null
+        coEvery { scheduleRepository.getScheduleEmergencyEndsAtSync() } returns null
+        coEvery { activateSessionUseCase(any()) } returns com.focuslock.domain.usecase.ActivationResult.Failed(RuntimeException("db"))
+
+        val result = worker.doWork()
+
+        assertEquals(androidx.work.ListenableWorker.Result.retry(), result)
+    }
+
+    @Test
+    fun `runCheck does not rearm alarm when schedule is disabled before lock acquisition`() = runBlocking {
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returnsMany listOf(true, false)
+
+        assertTrue(worker.runCheck(monday2100))
+
+        io.mockk.verify(exactly = 0) { scheduleAlarmScheduler.scheduleNext(any(), any()) }
+        coVerify(exactly = 0) { activateSessionUseCase.invoke(any()) }
+    }
+
+    @Test
+    fun `runCheck revalidates removed window inside activation lock and skips activation`() = runBlocking {
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+        coEvery { scheduleRepository.getWindowsSync() } returnsMany listOf(listOf(mondayWindow), emptyList())
+
+        assertTrue(worker.runCheck(monday2100))
+
+        coVerify(exactly = 0) { activateSessionUseCase.invoke(any()) }
+        coVerify(exactly = 0) { scheduleRepository.setLastFiredSchedule(any()) }
+    }
+
+    @Test
+    fun `runCheck recomputes remaining duration inside lock and skips when below minimum`() = runBlocking {
+        val window = ScheduleWindowEntity(weekday = 1, startMinutes = 1200, endMinutes = 1320)
+        val beforeBoundary = LocalDateTime.of(2026, 10, 12, 21, 58, 0)
+        val almostEnded = LocalDateTime.of(2026, 10, 12, 21, 59, 5)
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+        coEvery { scheduleRepository.getWindowsSync() } returns listOf(window)
+
+        assertTrue(worker.runCheck(beforeBoundary) { almostEnded })
+
+        coVerify(exactly = 0) { activateSessionUseCase.invoke(any()) }
+    }
+
+    @Test
+    fun `failed repair dispatch keeps occurrence key eligible and retries doWork`() = runBlocking {
+        every { PermissionChecker.isOverlayPermissionGranted(any<Context>()) } returns false
+        every { PermissionChecker.isNotificationPermissionGranted(any<Context>()) } returns false
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+        coEvery { scheduleRepository.getWindowsSync() } returns listOf(mondayWindow)
+
+        assertEquals(androidx.work.ListenableWorker.Result.retry(), worker.doWork())
+        assertNull(ScheduleCheckWorker.lastPermissionEnforcementKey)
     }
 
     private fun drainStartedServices(): List<android.content.Intent> {

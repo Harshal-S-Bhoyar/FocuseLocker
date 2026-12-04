@@ -1,4 +1,5 @@
 import java.util.Properties
+import java.util.concurrent.TimeUnit
 
 plugins {
     id("com.android.application")
@@ -33,7 +34,8 @@ fun getSecret(key: String, default: String): String {
         ?: default
 }
 
-val defaultBackendUrl = "\"\""
+val backendPort = 3000
+val defaultBackendUrl = "\"http://127.0.0.1:$backendPort\""
 val defaultNextDnsBaseUrl = "\"\""
 val defaultFallbackDns = "\"\""
 
@@ -132,6 +134,7 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
         unitTests.isIncludeAndroidResources = true
+        unitTests.all { it.forkEvery = 10 }
     }
 
     sourceSets {
@@ -144,6 +147,60 @@ android {
     lint {
         disable += "GradleDependency"
     }
+}
+
+// Keeps the ADB reverse tunnel alive after every debug install.
+// ponytail: single ProcessBuilder task, no device polling; installDebug only runs with a device attached.
+val adbReverseBackend = tasks.register("adbReverseBackend") {
+    group = "install"
+    description = "Maps device port $backendPort to the host backend on port $backendPort."
+    val adbPath = android.adbExecutable.absolutePath
+    val port = backendPort
+    doLast {
+        val envSerial = System.getenv("ANDROID_SERIAL")?.trim()?.takeIf { it.isNotEmpty() }
+        val serials = if (envSerial != null) {
+            listOf(envSerial)
+        } else {
+            val listProc = ProcessBuilder(adbPath, "devices").redirectErrorStream(true).start()
+            if (!listProc.waitFor(15, TimeUnit.SECONDS)) {
+                listProc.destroyForcibly()
+                throw GradleException("adb devices timed out after 15s")
+            }
+            val devicesOut = listProc.inputStream.bufferedReader().readText()
+            if (listProc.exitValue() != 0) {
+                throw GradleException("adb devices failed:\n$devicesOut")
+            }
+            val parsed = devicesOut.lineSequence()
+                .map { it.trim() }
+                .filter { it.endsWith("\tdevice") }
+                .map { it.substringBefore('\t') }
+                .toList()
+            if (parsed.isEmpty()) {
+                throw GradleException("No online ADB devices found for adb reverse tcp:$port:\n$devicesOut")
+            }
+            parsed
+        }
+        if (serials.isEmpty()) {
+            throw GradleException("No connected ADB devices found for adb reverse tcp:$port")
+        }
+        for (serial in serials) {
+            val revProc = ProcessBuilder(adbPath, "-s", serial, "reverse", "tcp:$port", "tcp:$port")
+                .redirectErrorStream(true)
+                .start()
+            if (!revProc.waitFor(15, TimeUnit.SECONDS)) {
+                revProc.destroyForcibly()
+                throw GradleException("adb -s $serial reverse tcp:$port timed out after 15s")
+            }
+            val revOut = revProc.inputStream.bufferedReader().readText()
+            if (revProc.exitValue() != 0) {
+                throw GradleException("adb -s $serial reverse tcp:$port failed:\n$revOut")
+            }
+        }
+    }
+}
+
+tasks.matching { it.name == "installDebug" }.configureEach {
+    finalizedBy(adbReverseBackend)
 }
 
 ksp {

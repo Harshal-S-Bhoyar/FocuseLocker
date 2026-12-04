@@ -61,6 +61,9 @@ class ScheduleFlowAdversarialTest {
         every { scheduleRepository.getWindows() } returns windowsFlow
         every { scheduleRepository.isScheduleEnabled() } returns MutableStateFlow(false)
         coEvery { scheduleRepository.getWindowsSync() } answers { windowsFlow.value }
+        coEvery { scheduleRepository.withScheduleLock(any<suspend () -> Any?>()) } coAnswers {
+            firstArg<suspend () -> Any?>().invoke()
+        }
     }
 
     @After

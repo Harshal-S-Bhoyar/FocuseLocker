@@ -3,12 +3,12 @@ package com.focuslock.service.overlay
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.IBinder
-import timber.log.Timber
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -28,12 +28,14 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.focuslock.MainActivity
 import com.focuslock.R
 import com.focuslock.ui.overlay.BlockingOverlayScreen
+import com.focuslock.ui.overlay.PermissionRepairActivity
 import com.focuslock.ui.theme.FocusLockTheme
+import timber.log.Timber
 
 /**
  * BlockingOverlayService manages the full-screen overlay UI that is shown to the user
- * when they attempt to browse a blocked URL, block keyword, or access protected system
- * settings screens (like settings, app manager) during an active FocusLock session.
+ * when they attempt to open a blocked app, access a keyword-blocked domain, or enter
+ * protected system settings during an active FocusLock session.
  */
 class BlockingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner {
 
@@ -50,8 +52,7 @@ class BlockingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
 
     private lateinit var windowManager: WindowManager
     private var composeView: ComposeView? = null
-    
-    // Lifecycle components needed for ComposeView
+
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val store = ViewModelStore()
     private val savedStateRegistryController = SavedStateRegistryController.create(this)
@@ -63,10 +64,10 @@ class BlockingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        
+
         savedStateRegistryController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-        
+
         createNotificationChannel()
         if (android.os.Build.VERSION.SDK_INT >= 34) {
             startForeground(
@@ -85,7 +86,7 @@ class BlockingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
             stopSelf()
             return START_NOT_STICKY
         }
-        
+
         if (intent?.action == ACTION_SHOW_OVERLAY) {
             val matchedTerm = intent.getStringExtra(EXTRA_MATCHED_TERM)
                 ?.take(256)?.replace(Regex("[^\\p{L}\\p{N}\\s.\\-_/]"), "")
@@ -94,17 +95,16 @@ class BlockingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
                 ?.take(256)?.replace(Regex("[^\\p{L}\\p{N}\\s.\\-_/]"), "")
                 ?: "Unknown"
             val timeRemaining = intent.getLongExtra(EXTRA_TIME_REMAINING, 0L)
-                .coerceIn(0L, 168L * 60L * 60L * 1_000L)            
+                .coerceIn(0L, 168L * 60L * 60L * 1_000L)
             showOverlay(matchedTerm, blockReason, timeRemaining)
         }
-        
+
         return START_NOT_STICKY
     }
 
     private fun showOverlay(matchedTerm: String, blockReason: String, timeRemaining: Long) {
-        if (composeView != null) {
-            // Update existing view if it is already shown
-            composeView?.setContent {
+        composeView?.let { existingView ->
+            existingView.setContent {
                 FocusLockTheme {
                     BlockingOverlayScreen(
                         matchedTerm = matchedTerm,
@@ -115,17 +115,24 @@ class BlockingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
                     )
                 }
             }
+            if (blockReason != "KEYWORD_MATCH") {
+                launchHome()
+            }
             return
         }
 
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        if (!lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        }
+        if (!lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        }
 
-        composeView = ComposeView(this).apply {
+        val view = ComposeView(this).apply {
             setViewTreeLifecycleOwner(this@BlockingOverlayService)
             setViewTreeSavedStateRegistryOwner(this@BlockingOverlayService)
             setViewTreeViewModelStoreOwner(this@BlockingOverlayService)
-            
+
             setContent {
                 FocusLockTheme {
                     BlockingOverlayScreen(
@@ -138,17 +145,13 @@ class BlockingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
                 }
             }
         }
-        
-        // Ensure intercepting back button
-        composeView?.isFocusableInTouchMode = true
-        composeView?.setOnKeyListener { _, keyCode, event ->
+
+        view.isFocusableInTouchMode = true
+        view.setOnKeyListener { _, keyCode, event ->
             if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                // Intercept back button and force return to home
-                val homeIntent = Intent(Intent.ACTION_MAIN).apply {
-                    addCategory(Intent.CATEGORY_HOME)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                }
-                startActivity(homeIntent)
+                launchHome()
+                hideOverlay()
+                stopSelf()
                 true
             } else {
                 false
@@ -159,21 +162,36 @@ class BlockingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.CENTER
         }
-        
-        // Remove FLAG_NOT_FOCUSABLE to receive key events (like BACK button)
-        params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
 
         try {
-            windowManager.addView(composeView, params)
+            windowManager.addView(view, params)
+            composeView = view
+            // Post-addView Home dispatch moves blocked apps out of foreground; skip for domain blocks
+            // so a background DNS query cannot bounce an unrelated foreground task to Home.
+            if (blockReason != "KEYWORD_MATCH") {
+                launchHome()
+            }
         } catch (e: Exception) {
+            view.disposeComposition()
             Timber.tag(TAG).e(e, "Unable to show blocking overlay")
+        }
+    }
+
+    private fun launchHome() {
+        val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_HOME)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        try {
+            startActivity(homeIntent)
+        } catch (e: Exception) {
+            Timber.tag(TAG).w(e, "Failed to launch Home from overlay")
         }
     }
 
@@ -194,15 +212,14 @@ class BlockingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
             putExtra("navigate_to", "active_session")
         }
         startActivity(intent)
-        // Auto-dismiss logic should be handled by accessibility service detecting URL change
         hideOverlay()
         stopSelf()
     }
-    
+
     private fun openUnlockFlow() {
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra("navigate_to", "early_unlock") // Let the activity route correctly
+            putExtra("navigate_to", "early_unlock")
         }
         startActivity(intent)
         hideOverlay()
@@ -232,22 +249,22 @@ class BlockingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
 
     private fun createNotification(): Notification {
         // ponytail: no-op PendingIntent prevents default tap→App Info navigation
-        val noOpIntent = android.app.PendingIntent.getActivity(
-            this, 0,
-            Intent(this, com.focuslock.MainActivity::class.java).apply {
+        val noOpIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             },
-            android.app.PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_IMMUTABLE
         )
-        
-        val repairIntent = Intent(this, com.focuslock.MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra("navigate_to", "permissions_repair")
-        }
-        val repairPendingIntent = android.app.PendingIntent.getActivity(
-            this, 1, repairIntent, android.app.PendingIntent.FLAG_IMMUTABLE
+
+        val repairPendingIntent = PendingIntent.getActivity(
+            this,
+            1,
+            PermissionRepairActivity.createIntent(this),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.overlay_notification_title))
             .setContentText(getString(R.string.overlay_notification_text))

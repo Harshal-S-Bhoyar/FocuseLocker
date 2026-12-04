@@ -68,7 +68,7 @@ class BootSecurityIntegrationTest {
     }
 
     @Test
-    fun `Integration Flow - Boot to Permission Repair if accessibility is disabled`() = runTest {
+    fun `Integration Flow - Boot to Permission Repair if usage access is disabled`() = runTest {
         bootReceiver.ioDispatcher = StandardTestDispatcher(testScheduler)
         
         // 1. Simulate an active session existing in the database
@@ -83,9 +83,11 @@ class BootSecurityIntegrationTest {
         )
         coEvery { sessionRepository.getActiveSessionSync() } returns activeSession
 
-        // 2. Simulate Accessibility Service being killed by the OS (permissions disabled)
-        every { PermissionChecker.isAccessibilityServiceEnabled(any()) } returns false
+        // 2. Simulate Usage Access being revoked (permissions disabled)
+        every { PermissionChecker.isUsageAccessGranted(any()) } returns false
         every { PermissionChecker.isOverlayPermissionGranted(any()) } returns true
+        every { PermissionChecker.isDeviceAdminEnabled(any()) } returns true
+        every { PermissionChecker.isVpnPermissionGranted(any()) } returns true
 
         // 3. Trigger Boot process
         val intent = Intent(Intent.ACTION_BOOT_COMPLETED)
@@ -96,17 +98,21 @@ class BootSecurityIntegrationTest {
         verify { workScheduler.scheduleSessionTimers(activeSession.expiresAt!!) }
         verify { sessionRuntimeController.startRuntime(any()) }
 
-        // 5. Verify the integration link: BootReceiver launched PermissionEnforcementService
+        // 5. Verify the integration link: BootReceiver delegates watchdog to startRuntime() and launches PermissionEnforcementService
         val shadowApp = shadowOf(context as android.app.Application)
-        
-        // The first service started is PermissionWatchdogService
-        val watchdogIntent = shadowApp.nextStartedService
-        assertNotNull("System should launch watchdog service", watchdogIntent)
-        assertEquals(com.focuslock.service.watchdog.PermissionWatchdogService::class.java.name, watchdogIntent?.component?.className)
-
-        // The second service started should be PermissionEnforcementService
-        val enforcementIntent = shadowApp.nextStartedService
-        assertNotNull("System should launch an enforcement service when permissions are dead", enforcementIntent)
-        assertEquals(com.focuslock.service.overlay.PermissionEnforcementService::class.java.name, enforcementIntent?.component?.className)
+        val startedServices = mutableListOf<Intent>()
+        var next = shadowApp.nextStartedService
+        while (next != null) {
+            startedServices.add(next)
+            next = shadowApp.nextStartedService
+        }
+        assertFalse(
+            "BootReceiver must not start PermissionWatchdogService directly",
+            startedServices.any { it.component?.className == com.focuslock.service.watchdog.PermissionWatchdogService::class.java.name }
+        )
+        assertTrue(
+            "System should launch an enforcement service when permissions are dead",
+            startedServices.any { it.component?.className == com.focuslock.service.overlay.PermissionEnforcementService::class.java.name }
+        )
     }
 }

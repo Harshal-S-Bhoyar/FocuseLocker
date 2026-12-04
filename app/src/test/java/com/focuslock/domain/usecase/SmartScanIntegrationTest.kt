@@ -90,7 +90,7 @@ class SmartScanIntegrationTest {
     fun `integration - invalid URL fails open without repository or network access`() = runTest {
         val result = useCase("https://[invalid", listOf("casino"))
 
-        assertEquals(SmartScanResult.Clean, result)
+        assertEquals(SmartScanResult.FetchFailed("invalid_url"), result)
         coVerify(exactly = 0) { fetcher.fetchPageSignals(any()) }
         coVerify(exactly = 0) { blockingRepository.getCachedDomainStatus(any()) }
     }
@@ -161,5 +161,18 @@ class SmartScanIntegrationTest {
 
         assertEquals(SmartScanResult.Clean, second)
         coVerify(exactly = 1) { fetcher.fetchPageSignals(url) }
+    }
+
+    @Test
+    fun `integration - uninitialized scanner rebuilds synchronously before scanning`() = runTest {
+        val url = "https://uninitialized.example.com/page"
+        coEvery { fetcher.fetchPageSignals(url) } returns FetchOutcome.Success(
+            mapOf("page_description" to "online casino bonus")
+        )
+
+        val result = useCase(url, listOf("casino"))
+
+        assertTrue(result is SmartScanResult.Blocked)
+        assertEquals("casino", (result as SmartScanResult.Blocked).keyword)
     }
 }

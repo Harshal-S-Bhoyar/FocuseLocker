@@ -2,6 +2,7 @@ package com.focuslock.domain.usecase
 
 import com.focuslock.domain.model.UnlockRequest
 import com.focuslock.domain.model.UnlockRequestStatus
+import com.focuslock.data.repository.ScheduleRepository
 import com.focuslock.data.repository.UnlockRepository
 import com.focuslock.data.worker.WorkScheduler
 import io.mockk.coEvery
@@ -19,15 +20,21 @@ class StartEmergencyBypassUseCaseTest {
 
     private lateinit var unlockRepository: UnlockRepository
     private lateinit var workScheduler: WorkScheduler
+    private lateinit var scheduleRepository: ScheduleRepository
     private lateinit var useCase: StartEmergencyBypassUseCase
 
     @Before
     fun setup() {
         unlockRepository = mockk(relaxed = true)
         workScheduler = mockk(relaxed = true)
+        scheduleRepository = mockk(relaxed = true)
+        coEvery { scheduleRepository.withScheduleLock(any<suspend () -> Any?>()) } coAnswers {
+            firstArg<suspend () -> Any?>().invoke()
+        }
         useCase = StartEmergencyBypassUseCase(
             unlockRepository = unlockRepository,
-            workScheduler = workScheduler
+            workScheduler = workScheduler,
+            scheduleRepository = scheduleRepository
         )
     }
 
@@ -135,5 +142,17 @@ class StartEmergencyBypassUseCaseTest {
         coVerify(exactly = 1) { unlockRepository.createRequest(sessionId) }
         coVerify(exactly = 1) { unlockRepository.updateStatus(newRequestId, UnlockRequestStatus.EMERGENCY) }
         coVerify(exactly = 1) { workScheduler.scheduleEmergencyBypass(any()) }
+    }
+
+    @Test
+    fun `invoke persists schedule emergency timestamp when schedule is enabled`() = runTest {
+        coEvery { unlockRepository.getLatestRequestSync(1L) } returns null
+        coEvery { unlockRepository.createRequest(1L) } returns 10L
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+
+        val result = useCase(1L)
+
+        assertTrue(result.isSuccess)
+        coVerify(exactly = 1) { scheduleRepository.setScheduleEmergencyEndsAt(any()) }
     }
 }

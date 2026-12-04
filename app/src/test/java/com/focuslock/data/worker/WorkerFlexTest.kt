@@ -31,7 +31,11 @@ class WorkerFlexTest {
         mockkStatic(WorkManager::class)
         try { mockkObject(WorkManager) } catch (e: Exception) {}
         every { WorkManager.getInstance(any()) } returns workManager
-        scheduler = WorkScheduler(context)
+        scheduler = WorkScheduler(
+            context,
+            mockk(relaxed = true),
+            mockk(relaxed = true)
+        )
         scheduler.isUserUnlocked = { true }
     }
 
@@ -60,7 +64,7 @@ class WorkerFlexTest {
     fun `session timers carry interval plus flex`() {
         val slots = mutableListOf<PeriodicWorkRequest>()
         scheduler.scheduleSessionTimers(System.currentTimeMillis() + 60_000L)
-        verify(exactly = 2) {
+        verify(exactly = 1) {
             workManager.enqueueUniquePeriodicWork(
                 any(),
                 androidx.work.ExistingPeriodicWorkPolicy.UPDATE,

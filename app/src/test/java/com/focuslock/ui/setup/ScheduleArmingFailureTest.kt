@@ -47,6 +47,9 @@ class ScheduleArmingFailureTest {
         every { repository.getWindows() } returns MutableStateFlow(emptyList())
         every { repository.isScheduleEnabled() } returns MutableStateFlow(false)
         coEvery { repository.getWindowsSync() } returns emptyList()
+        coEvery { repository.withScheduleLock(any<suspend () -> Any?>()) } coAnswers {
+            firstArg<suspend () -> Any?>().invoke()
+        }
     }
 
     @After
@@ -82,12 +85,16 @@ class ScheduleArmingFailureTest {
 
     @Test
     fun `successful enable still completes onboarding`() = runTest(testDispatcher) {
-        viewModel = viewModelWith()
+        val workScheduler = mockk<WorkScheduler>(relaxed = true)
+        val windows = listOf(ScheduleWindowEntity(1L, 1, 600, 660))
+        coEvery { repository.getWindowsSync() } returns windows
+        viewModel = viewModelWith(workScheduler)
 
         viewModel.armScheduleAndCheckActivation()
         advanceUntilIdle()
 
         coVerify { appSettingsRepository.setOnboardingComplete() }
+        coVerify { workScheduler.scheduleNextWindowAlarm(any(), windows) }
     }
 
     @Test

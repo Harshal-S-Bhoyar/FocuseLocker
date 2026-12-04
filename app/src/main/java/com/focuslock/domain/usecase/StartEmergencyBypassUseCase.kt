@@ -1,15 +1,18 @@
 package com.focuslock.domain.usecase
 
 import com.focuslock.domain.model.UnlockRequestStatus
+import com.focuslock.data.repository.ScheduleRepository
 import com.focuslock.data.repository.UnlockRepository
 import com.focuslock.data.worker.WorkScheduler
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 class StartEmergencyBypassUseCase @Inject constructor(
     private val unlockRepository: UnlockRepository,
-    private val workScheduler: WorkScheduler
+    private val workScheduler: WorkScheduler,
+    private val scheduleRepository: ScheduleRepository
 ) {
     suspend operator fun invoke(sessionId: Long): Result<Unit> = withContext(Dispatchers.IO) {
         try {
@@ -26,9 +29,16 @@ class StartEmergencyBypassUseCase @Inject constructor(
             val delayMillis = 24 * 60 * 60 * 1000L
             val endsAt = System.currentTimeMillis() + delayMillis
             unlockRepository.setCooldownEndsAt(requestId, endsAt)
-            workScheduler.scheduleEmergencyBypass(endsAt)
+            scheduleRepository.withScheduleLock {
+                if (scheduleRepository.isScheduleEnabledSync()) {
+                    scheduleRepository.setScheduleEmergencyEndsAt(endsAt)
+                }
+                workScheduler.scheduleEmergencyBypass(endsAt)
+            }
             
             Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             timber.log.Timber.e(e, "Error starting emergency bypass")
             Result.failure(e)

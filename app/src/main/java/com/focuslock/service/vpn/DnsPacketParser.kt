@@ -19,6 +19,7 @@ object DnsPacketParser {
         
         if (version == 4) {
             val ihl = versionAndIhl and 0x0F
+            if (ihl < 5) return null
             ipHeaderLength = ihl * 4
             if (length < ipHeaderLength + 8) return null
             
@@ -45,7 +46,7 @@ object DnsPacketParser {
         if (length < dnsOffset + 12) return null
         
         val qdCount = buffer.getShort(dnsOffset + 4).toInt() and 0xFFFF
-        if (qdCount == 0) return null
+        if (qdCount != 1) return null
         
         var queryOffset = dnsOffset + 12
         val domainName = StringBuilder()

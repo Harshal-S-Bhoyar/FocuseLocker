@@ -15,6 +15,11 @@ sealed interface ScheduleValidation {
     data class Invalid(val reason: String) : ScheduleValidation
 }
 
+data class NextScheduleStart(
+    val window: ScheduleWindowEntity,
+    val startEpochMillis: Long
+)
+
 class ScheduleEngine @Inject constructor() {
 
     fun validate(windows: List<ScheduleWindowEntity>): ScheduleValidation {
@@ -108,11 +113,14 @@ class ScheduleEngine @Inject constructor() {
      * Epoch of the next window start strictly after [now], or null when no window exists.
      * The exact-alarm path uses it so a start is not missed between periodic checks.
      */
-    fun nextStartEpochMillis(windows: List<ScheduleWindowEntity>, now: LocalDateTime): Long? {
+    fun nextStartEpochMillis(windows: List<ScheduleWindowEntity>, now: LocalDateTime): Long? =
+        nextWindowStart(windows, now)?.startEpochMillis
+
+    fun nextWindowStart(windows: List<ScheduleWindowEntity>, now: LocalDateTime): NextScheduleStart? {
         if (windows.isEmpty()) return null
         val zone = ZoneId.systemDefault()
         val nowMs = epochMillis(now)
-        var best: Long? = null
+        var best: NextScheduleStart? = null
         for (w in windows) {
             for (dayOffset in 0..7) {
                 val date = now.toLocalDate().plusDays(dayOffset.toLong())
@@ -121,7 +129,9 @@ class ScheduleEngine @Inject constructor() {
                     .plusMinutes(w.startMinutes.toLong())
                     .toInstant()
                     .toEpochMilli()
-                if (start > nowMs && (best == null || start < best!!)) best = start
+                if (start > nowMs && (best == null || start < best.startEpochMillis)) {
+                    best = NextScheduleStart(w, start)
+                }
             }
         }
         return best

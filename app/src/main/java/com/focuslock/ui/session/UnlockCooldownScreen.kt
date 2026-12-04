@@ -34,6 +34,21 @@ fun UnlockCooldownScreen(
         mutableLongStateOf(maxOf(0L, endsAt - System.currentTimeMillis()))
     }
 
+    var notifiedExpired by remember { mutableStateOf(false) }
+    val fireExpiredOnce = {
+        if (!notifiedExpired) {
+            notifiedExpired = true
+            onCooldownExpired()
+        }
+    }
+
+    // Navigate away if the background worker completed the unlock first
+    LaunchedEffect(state) {
+        if (state is UnlockUiState.Unlocked) {
+            fireExpiredOnce()
+        }
+    }
+
     // Tick the countdown every second
     LaunchedEffect(endsAt) {
         while (remainingMillis > 0L) {
@@ -42,8 +57,7 @@ fun UnlockCooldownScreen(
         }
         // Countdown reached zero — cooldown is over
         if (endsAt > 0L && remainingMillis <= 0L) {
-            viewModel.completeCooldownAndKillSession()
-            onCooldownExpired()
+            viewModel.completeCooldownAndKillSession(endsAt, fireExpiredOnce)
         }
     }
 
@@ -101,7 +115,14 @@ fun UnlockCooldownScreen(
             Spacer(modifier = Modifier.height(32.dp))
 
             // LIVE countdown display — replaces static clock string
-            if (endsAt > 0L) {
+            if (state is UnlockUiState.Error) {
+                Text(
+                    text = (state as UnlockUiState.Error).message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    textAlign = TextAlign.Center
+                )
+            } else if (endsAt > 0L) {
                 Text(
                     text = countdownText,
                     style = MaterialTheme.typography.displayLarge,

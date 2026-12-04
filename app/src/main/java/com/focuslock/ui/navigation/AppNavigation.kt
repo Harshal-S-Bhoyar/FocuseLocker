@@ -28,7 +28,6 @@ sealed class Screen(val route: String) {
     object KeywordSelection : Screen("keyword_selection")
     object ScheduleMode : Screen("schedule_mode")
     object ScheduleEditor : Screen("schedule_editor")
-    object ScheduleConfirm : Screen("schedule_confirm")
     object ScheduleManage : Screen("schedule_manage")
     object TimerSetup : Screen("timer_setup")
     object SessionConfirmation : Screen("session_confirmation")
@@ -57,19 +56,12 @@ internal data class VerifyNav(val dest: String, val popUpTo: String)
 
 internal fun verifyNav(durationMillis: Long): VerifyNav = when {
     durationMillis < 0L -> VerifyNav(Screen.ScheduleMode.route, Screen.KeywordSelection.route)
-    durationMillis == 0L -> VerifyNav(Screen.ScheduleConfirm.route, Screen.CategorySelection.route)
+    durationMillis == 0L -> VerifyNav(Screen.ScheduleEditor.route, Screen.CategorySelection.route)
     else -> VerifyNav(
         Screen.SessionConfirmation.route + "/$durationMillis",
         Screen.CategorySelection.route
     )
 }
-
-// ponytail: pure routing decisions for schedule confirmation and category selection
-// ponytail: live=true marks the schedule hand-off for a window that is already running, so the
-// confirmation screen may enter it instead of activating a second session. Other callers omit it
-// and the route's default (false) applies.
-internal fun scheduleConfirmNav(liveRemainingMillis: Long?): String? =
-    liveRemainingMillis?.let { Screen.SessionConfirmation.route + "/$it?live=true" }
 
 // ── Navigation host ───────────────────────────────────────────────────────────
 
@@ -185,27 +177,17 @@ fun AppNavigation(
         composable(Screen.ScheduleEditor.route) {
             com.focuslock.ui.setup.ScheduleEditorScreen(
                 onDone = { hasVerifiedContact ->
-                    if (hasVerifiedContact) {
-                        navController.navigate(Screen.ScheduleConfirm.route) {
-                            popUpTo(Screen.ScheduleMode.route) { inclusive = true }
-                        }
-                    } else {
+                    if (!hasVerifiedContact) {
                         // User needs trusted contact setup first; pass 0L to denote schedule path
                         navController.navigate(Screen.TrustedContactSetup.route + "/0") {
                             popUpTo(Screen.ScheduleMode.route) { inclusive = true }
                         }
                     }
-                }
-            )
-        }
-
-        composable(Screen.ScheduleConfirm.route) {
-            com.focuslock.ui.setup.ScheduleConfirmScreen(
-                onDone = { liveRemainingMillis ->
-                    // ponytail: a live window hands off to the session confirmation screen; a future
-                    // window leaves dest null and stays on ScheduleConfirmScreen in its armed terminal state.
-                    scheduleConfirmNav(liveRemainingMillis)?.let { dest ->
-                        navController.navigate(dest)
+                },
+                onArmed = {
+                    navController.navigate(Screen.ActiveSession.route) {
+                        // Clear the setup backstack once the schedule is armed
+                        popUpTo(navController.graph.id) { inclusive = true }
                     }
                 }
             )

@@ -80,4 +80,25 @@ class BootstrapDnsTest {
         
         assertTrue(ips.isEmpty())
     }
+
+    @Test
+    fun `parseDnsResponse rejects DNS packets with QR=0`() {
+        val queryWithAnswerBitCleared = "abcd0100000100010000000006676f6f676c6503636f6d0000010001c00c000100010000012c00048efa002e"
+        val bytes = queryWithAnswerBitCleared.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        @Suppress("UNCHECKED_CAST")
+        val ips = parseDnsResponseMethod.invoke(bootstrapDns, bytes, bytes.size) as List<InetAddress>
+        assertTrue(ips.isEmpty())
+    }
+
+    @Test
+    fun `lookup ignores blank fallback servers and throws UnknownHostException without protecting socket`() {
+        val dns = BootstrapDns(vpnService, listOf("", "   "))
+        try {
+            dns.lookup("nonexistent.invalid")
+            org.junit.Assert.fail("Expected UnknownHostException for nonexistent.invalid")
+        } catch (_: java.net.UnknownHostException) {
+            // Expected when fallback list is blank and vpnService suppresses Dns.SYSTEM
+        }
+        io.mockk.verify(exactly = 0) { vpnService.protect(any<java.net.DatagramSocket>()) }
+    }
 }

@@ -91,6 +91,23 @@ class OnboardingViewModelTest {
     }
 
     @Test
+    fun `when schedule is armed without active session navigates to active session`() = runTest {
+        coEvery { checkOnboardingStatusUseCase() } returns OnboardingStatus(
+            isOnboardingComplete = true,
+            hasVerifiedContact = true,
+            hasActiveSession = false,
+            isScheduleEnabled = true
+        )
+        coEvery { permissionStatusProvider.getStatus() } returns AppPermissionStatus(true, true, true, true, true, true)
+
+        viewModel = OnboardingViewModel(initializeAppUseCase, checkOnboardingStatusUseCase, permissionStatusProvider, testDispatcher)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertFalse(viewModel.uiState.value.isLoading)
+        assertEquals(OnboardingEvent.NavigateToActiveSession, viewModel.uiState.value.event)
+    }
+
+    @Test
     fun `when initialization fails loading is dismissed and no event is sent`() = runTest {
         coEvery { checkOnboardingStatusUseCase() } throws RuntimeException("Database error")
         coEvery { permissionStatusProvider.getStatus() } returns AppPermissionStatus(false, false, false, false, false, false)
@@ -139,14 +156,14 @@ class OnboardingViewModelTest {
     }
 
     @Test
-    fun `when active session exists but accessibility is missing and overlay is granted triggers StartPermissionEnforcement`() = runTest {
+    fun `when active session exists but usage access is missing and overlay is granted triggers StartPermissionEnforcement`() = runTest {
         coEvery { checkOnboardingStatusUseCase() } returns OnboardingStatus(
             isOnboardingComplete = true,
             hasVerifiedContact = true,
             hasActiveSession = true
         )
         coEvery { permissionStatusProvider.getStatus() } returns AppPermissionStatus(
-            accessibilityGranted = false,
+            usageStatsGranted = false,
             deviceAdminGranted = true,
             overlayGranted = true,
             vpnGranted = true,
@@ -162,14 +179,14 @@ class OnboardingViewModelTest {
     }
 
     @Test
-    fun `when active session exists but accessibility and overlay are missing navigates to PermissionRepair`() = runTest {
+    fun `when active session exists but usage access and overlay are missing navigates to PermissionRepair`() = runTest {
         coEvery { checkOnboardingStatusUseCase() } returns OnboardingStatus(
             isOnboardingComplete = true,
             hasVerifiedContact = true,
             hasActiveSession = true
         )
         coEvery { permissionStatusProvider.getStatus() } returns AppPermissionStatus(
-            accessibilityGranted = false,
+            usageStatsGranted = false,
             deviceAdminGranted = true,
             overlayGranted = false,
             vpnGranted = true,

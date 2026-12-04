@@ -18,6 +18,7 @@ import com.focuslock.domain.usecase.CheckOnboardingStatusUseCase
 import com.focuslock.domain.usecase.CleanupStaleSessionUseCase
 import com.focuslock.domain.usecase.InitializeAppUseCase
 import io.mockk.mockk
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -74,8 +75,18 @@ class StartupTimingTest {
                 database.trustedContactDao(),
                 mockk<FocusLockApi>(relaxed = true)
             ),
-            sessionRepository
+            sessionRepository,
+            com.focuslock.data.repository.ScheduleRepository(
+                database.scheduleDao(),
+                database.appSettingDao()
+            )
         )
+        // Warm start means the seed flag is already persisted; without this the test
+        // measures first-run asset seeding instead of launch latency.
+        runBlocking {
+            appSettingsRepository.initializeDefaultSettings()
+            appSettingsRepository.setDomainSeeded()
+        }
         viewModel = OnboardingViewModel(
             initializeAppUseCase,
             checkOnboardingStatusUseCase,

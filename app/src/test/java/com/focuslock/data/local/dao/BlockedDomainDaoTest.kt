@@ -146,4 +146,96 @@ class BlockedDomainDaoTest {
         assertEquals(1, domainDao.getDomainCount())
         assertTrue(domainDao.findActiveDomain("duplicate.com", System.currentTimeMillis()) != null)
     }
+
+    @Test
+    fun `upsertAutoBlockedDomain preserves curated row and upgrades expired auto-blocked row`() = runBlocking {
+        categoryDao.insertCategories(
+            listOf(
+                BlockedCategoryEntity(categoryKey = "SOCIAL_MEDIA", isActive = false),
+                BlockedCategoryEntity(categoryKey = "AUTO_BLOCKED", isActive = true)
+            )
+        )
+        domainDao.insertDomain(
+            BlockedDomainEntity(
+                domain = "reddit.com",
+                categoryKey = "SOCIAL_MEDIA",
+                isAutoBlocked = false,
+                blockStatus = "PERMANENT"
+            )
+        )
+        domainDao.upsertAutoBlockedDomain(
+            BlockedDomainEntity(
+                domain = "reddit.com",
+                categoryKey = "AUTO_BLOCKED",
+                isAutoBlocked = true,
+                matchedKeyword = "feed",
+                blockStatus = "CLEAN_CACHE",
+                expiresAt = 99_999L
+            )
+        )
+        val curatedRow = domainDao.findByDomainAnyExpiry("reddit.com")!!
+        assertEquals("SOCIAL_MEDIA", curatedRow.categoryKey)
+        assertEquals(false, curatedRow.isAutoBlocked)
+
+        domainDao.insertDomain(
+            BlockedDomainEntity(
+                domain = "spam.test",
+                categoryKey = "AUTO_BLOCKED",
+                isAutoBlocked = true,
+                matchedKeyword = "",
+                blockStatus = "CLEAN_CACHE",
+                expiresAt = 1L
+            )
+        )
+        domainDao.upsertAutoBlockedDomain(
+            BlockedDomainEntity(
+                domain = "spam.test",
+                categoryKey = "AUTO_BLOCKED",
+                isAutoBlocked = true,
+                matchedKeyword = "casino",
+                blockStatus = "PERMANENT",
+                expiresAt = null
+            )
+        )
+        val upgradedRow = domainDao.findByDomainAnyExpiry("spam.test")!!
+        assertEquals("PERMANENT", upgradedRow.blockStatus)
+        assertEquals("casino", upgradedRow.matchedKeyword)
+        assertEquals(null, upgradedRow.expiresAt)
+    }
+
+    @Test
+    fun `upsertAutoBlockedDomain marks a curated row for enforcement on permanent match`() = runBlocking {
+        categoryDao.insertCategories(
+            listOf(
+                BlockedCategoryEntity(categoryKey = "SOCIAL_MEDIA", isActive = false),
+                BlockedCategoryEntity(categoryKey = "AUTO_BLOCKED", isActive = true)
+            )
+        )
+        domainDao.insertDomain(
+            BlockedDomainEntity(
+                domain = "reddit.com",
+                categoryKey = "SOCIAL_MEDIA",
+                isAutoBlocked = false,
+                blockStatus = "PERMANENT"
+            )
+        )
+
+        domainDao.upsertAutoBlockedDomain(
+            BlockedDomainEntity(
+                domain = "reddit.com",
+                categoryKey = "AUTO_BLOCKED",
+                isAutoBlocked = true,
+                matchedKeyword = "feed",
+                blockStatus = "PERMANENT",
+                expiresAt = null
+            )
+        )
+
+        val row = domainDao.findByDomainAnyExpiry("reddit.com")!!
+        assertEquals("SOCIAL_MEDIA", row.categoryKey)
+        assertEquals(false, row.isAutoBlocked)
+        assertEquals("PERMANENT", row.blockStatus)
+        assertEquals("feed", row.matchedKeyword)
+        assertEquals(listOf("reddit.com"), domainDao.getAutoBlockedDomainListFlow().first())
+    }
 }

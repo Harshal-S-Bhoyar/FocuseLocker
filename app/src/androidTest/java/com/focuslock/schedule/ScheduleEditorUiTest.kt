@@ -3,9 +3,6 @@ package com.focuslock.schedule
 import android.content.Context
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.hasAnyAncestor
-import androidx.compose.ui.test.hasClickAction
-import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -93,10 +90,8 @@ class ScheduleEditorUiTest {
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithText(rowText).fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNode(
-            hasClickAction() and hasAnyAncestor(hasText(rowText)),
-            useUnmergedTree = true
-        ).performClick()
+        // The clickable Row merges its child Text, so the row itself is the node with the text.
+        composeRule.onNodeWithText(rowText).performClick()
     }
 
     private fun bumpStartHourAndSave() {

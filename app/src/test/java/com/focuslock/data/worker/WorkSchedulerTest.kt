@@ -4,9 +4,14 @@ import android.content.Context
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequest
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkManager
+import com.focuslock.data.local.entity.ScheduleWindowEntity
+import com.focuslock.data.repository.ScheduleRepository
 import com.focuslock.worker.ScheduleCheckWorker
+import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
@@ -15,27 +20,34 @@ import io.mockk.slot
 import io.mockk.unmockkObject
 import io.mockk.unmockkStatic
 import io.mockk.verify
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.time.LocalDateTime
 
 class WorkSchedulerTest {
 
     private lateinit var context: Context
     private lateinit var workManager: WorkManager
+    private lateinit var scheduleRepository: ScheduleRepository
+    private lateinit var alarmScheduler: ScheduleAlarmScheduler
     private lateinit var scheduler: WorkScheduler
 
     @Before
     fun setup() {
         context = mockk(relaxed = true)
         workManager = mockk(relaxed = true)
+        scheduleRepository = mockk(relaxed = true)
+        alarmScheduler = mockk(relaxed = true)
+        every { alarmScheduler.scheduleNext(any(), any()) } returns true
         mockkStatic(WorkManager::class)
         try { mockkObject(WorkManager) } catch (e: Exception) {}
         every { WorkManager.getInstance(any()) } returns workManager
 
-        scheduler = WorkScheduler(context)
+        scheduler = WorkScheduler(context, scheduleRepository, alarmScheduler)
         scheduler.workManager = workManager
     }
 
@@ -69,6 +81,97 @@ class WorkSchedulerTest {
         }
     }
 
+    @Test
+    fun `scheduleNextWindowAlarm arms from the stored windows`() = runBlocking {
+        val now = LocalDateTime.of(2026, 11, 25, 9, 30)
+        val windows = listOf(
+            ScheduleWindowEntity(id = 1L, weekday = 3, startMinutes = 600, endMinutes = 660)
+        )
+        coEvery { scheduleRepository.getWindowsSync() } returns windows
+
+        val armed = scheduler.scheduleNextWindowAlarm(now)
+
+        org.junit.Assert.assertTrue(armed)
+        verify(exactly = 1) { alarmScheduler.scheduleNext(windows, now) }
+    }
+
+    @Test
+    fun `scheduleNextWindowAlarm skips the alarm when windows cannot be read`() = runBlocking {
+        val now = LocalDateTime.of(2026, 11, 25, 9, 30)
+        coEvery { scheduleRepository.getWindowsSync() } throws IllegalStateException("db closed")
+
+        val armed = scheduler.scheduleNextWindowAlarm(now)
+
+        org.junit.Assert.assertFalse(armed)
+        verify(exactly = 0) { alarmScheduler.scheduleNext(any(), any()) }
+    }
+
+    @Test(expected = kotlinx.coroutines.CancellationException::class)
+    fun `scheduleNextWindowAlarm rethrows CancellationException`() = runBlocking<Unit> {
+        val now = LocalDateTime.of(2026, 11, 25, 9, 30)
+        coEvery { scheduleRepository.getWindowsSync() } throws kotlinx.coroutines.CancellationException("cancelled")
+
+        scheduler.scheduleNextWindowAlarm(now)
+    }
+
+    @Test
+    fun `scheduleNextWindowAlarm reuses supplied windows without rereading repository`() = runBlocking {
+        val now = LocalDateTime.of(2026, 11, 25, 9, 30)
+        val windows = listOf(ScheduleWindowEntity(id = 1L, weekday = 3, startMinutes = 600, endMinutes = 660))
+        coEvery { scheduleRepository.getWindowsSync() } throws IllegalStateException("should not read")
+
+        val armed = scheduler.scheduleNextWindowAlarm(now, windows)
+
+        assertTrue(armed)
+        verify(exactly = 1) { alarmScheduler.scheduleNext(windows, now) }
+    }
+
+    @Test
+    fun `triggerScheduleCheckNow skips enqueue while user is locked`() {
+        scheduler.isUserUnlocked = { false }
+
+        scheduler.triggerScheduleCheckNow()
+
+        verify(exactly = 0) {
+            workManager.enqueueUniqueWork(
+                any<String>(),
+                any<ExistingWorkPolicy>(),
+                any<OneTimeWorkRequest>()
+            )
+        }
+    }
+
+    @Test
+    fun `triggerScheduleCheckNow enqueues expedited schedule check when unlocked`() {
+        scheduler.isUserUnlocked = { true }
+        val requestSlot = slot<OneTimeWorkRequest>()
+
+        scheduler.triggerScheduleCheckNow()
+
+        verify(exactly = 1) {
+            workManager.enqueueUniqueWork(
+                "schedule_alarm_check",
+                ExistingWorkPolicy.REPLACE,
+                capture(requestSlot)
+            )
+        }
+        assertEquals(ScheduleCheckWorker::class.java.name, requestSlot.captured.workSpec.workerClassName)
+        assertTrue(requestSlot.captured.workSpec.expedited)
+        assertEquals(
+            OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST,
+            requestSlot.captured.workSpec.outOfQuotaPolicy
+        )
+    }
+
+    @Test
+    fun `cancelScheduleChecks cancels periodic and alarm check work and alarm scheduler`() {
+        scheduler.cancelScheduleChecks()
+
+        verify(exactly = 1) { workManager.cancelUniqueWork(ScheduleCheckWorker.WORK_NAME) }
+        verify(exactly = 1) { workManager.cancelUniqueWork("schedule_alarm_check") }
+        verify(exactly = 1) { alarmScheduler.cancel() }
+    }
+
     @After
     fun teardown() {
         unmockkStatic(WorkManager::class)
@@ -81,17 +184,9 @@ class WorkSchedulerTest {
 
         scheduler.scheduleSessionTimers(futureTime)
 
-        verify {
+        verify(exactly = 1) {
             workManager.enqueueUniquePeriodicWork(
                 "session_timer_work",
-                ExistingPeriodicWorkPolicy.UPDATE,
-                (any() as androidx.work.PeriodicWorkRequest)
-            )
-        }
-
-        verify {
-            workManager.enqueueUniquePeriodicWork(
-                AccessibilityHealthWorker.WORK_NAME,
                 ExistingPeriodicWorkPolicy.UPDATE,
                 (any() as androidx.work.PeriodicWorkRequest)
             )
@@ -112,17 +207,9 @@ class WorkSchedulerTest {
 
         scheduler.scheduleSessionTimers(pastTime)
 
-        verify {
+        verify(exactly = 1) {
             workManager.enqueueUniquePeriodicWork(
                 "session_timer_work",
-                ExistingPeriodicWorkPolicy.UPDATE,
-                (any() as androidx.work.PeriodicWorkRequest)
-            )
-        }
-
-        verify {
-            workManager.enqueueUniquePeriodicWork(
-                AccessibilityHealthWorker.WORK_NAME,
                 ExistingPeriodicWorkPolicy.UPDATE,
                 (any() as androidx.work.PeriodicWorkRequest)
             )
@@ -143,7 +230,7 @@ class WorkSchedulerTest {
 
         verify { workManager.cancelUniqueWork("session_timer_work") }
         verify { workManager.cancelUniqueWork("session_expiry_work") }
-        verify { workManager.cancelUniqueWork(AccessibilityHealthWorker.WORK_NAME) }
+        verify { workManager.cancelUniqueWork("accessibility_health_worker") }
     }
 
     @Test

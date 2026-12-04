@@ -1,30 +1,30 @@
 package com.focuslock.ui.onboarding
 
+import android.content.Context
+import com.focuslock.data.repository.AppSettingsRepository
 import com.focuslock.domain.permission.AppPermissionStatus
 import com.focuslock.domain.permission.AppPermissionStatusProvider
-import com.focuslock.data.repository.AppSettingsRepository
+import com.focuslock.util.OemAutostartHelper
+import com.focuslock.util.OemBatteryOptimizationHelper
+import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.flow.flowOf
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
-import android.content.Context
-import android.content.Intent
-import com.focuslock.util.OemAutostartHelper
-import com.focuslock.util.OemBatteryOptimizationHelper
-import io.mockk.mockkObject
-import io.mockk.unmockkObject
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PermissionSetupViewModelTest {
@@ -43,7 +43,7 @@ class PermissionSetupViewModelTest {
         every { OemAutostartHelper.getAutostartIntentsList(any()) } returns emptyList()
         every { OemBatteryOptimizationHelper.getBatteryOptimizationIntentsList(any()) } returns emptyList()
         every { permissionStatusProvider.getStatus() } returns permissionStatus()
-        io.mockk.coEvery { appSettingsRepository.setSetting(any(), any()) } returns Unit
+        coEvery { appSettingsRepository.setSetting(any(), any()) } returns Unit
         every { appSettingsRepository.getSetting(any()) } returns flowOf(null)
         every { appSettingsRepository.getSetting("battery_optimization_acknowledged") } returns flowOf("true")
         every { appSettingsRepository.getSetting("autostart_acknowledged") } returns flowOf("true")
@@ -61,7 +61,7 @@ class PermissionSetupViewModelTest {
         viewModel = PermissionSetupViewModel(permissionStatusProvider, appSettingsRepository, context)
 
         val state = viewModel.uiState.value
-        assertFalse(state.permissions.accessibilityGranted)
+        assertFalse(state.permissions.usageStatsGranted)
         assertFalse(state.permissions.deviceAdminGranted)
         assertFalse(state.permissions.overlayGranted)
         assertFalse(state.permissions.batteryOptimizationIgnored)
@@ -74,7 +74,7 @@ class PermissionSetupViewModelTest {
     @Test
     fun `refreshPermissions correctly maps active permissions`() = runTest(testDispatcher) {
         every { permissionStatusProvider.getStatus() } returns permissionStatus(
-            accessibilityGranted = true,
+            usageStatsGranted = true,
             deviceAdminGranted = true,
             batteryOptimizationIgnored = true,
             notificationGranted = true
@@ -85,19 +85,19 @@ class PermissionSetupViewModelTest {
         testDispatcher.scheduler.advanceUntilIdle()
 
         val permissions = viewModel.uiState.value.permissions
-        assertTrue(permissions.accessibilityGranted)
+        assertTrue(permissions.usageStatsGranted)
         assertTrue(permissions.deviceAdminGranted)
         assertFalse(permissions.overlayGranted)
         assertTrue(permissions.batteryOptimizationIgnored)
         assertFalse(permissions.vpnGranted)
         assertTrue(permissions.notificationGranted)
-        assertFalse(permissions.allCriticalGranted) // overlay is critical and false
+        assertFalse(permissions.allCriticalGranted)
     }
 
     @Test
     fun `when all critical permissions are granted allCriticalGranted is true`() = runTest(testDispatcher) {
         every { permissionStatusProvider.getStatus() } returns permissionStatus(
-            accessibilityGranted = true,
+            usageStatsGranted = true,
             deviceAdminGranted = true,
             overlayGranted = true,
             vpnGranted = true,
@@ -110,7 +110,7 @@ class PermissionSetupViewModelTest {
         testDispatcher.scheduler.advanceUntilIdle()
 
         val permissions = viewModel.uiState.value.permissions
-        assertTrue(permissions.accessibilityGranted)
+        assertTrue(permissions.usageStatsGranted)
         assertTrue(permissions.deviceAdminGranted)
         assertTrue(permissions.overlayGranted)
         assertTrue(permissions.allCriticalGranted)
@@ -138,7 +138,7 @@ class PermissionSetupViewModelTest {
     @Test
     fun `onContinueClicked saves setting and navigates when critical permissions are granted`() = runTest(testDispatcher) {
         every { permissionStatusProvider.getStatus() } returns permissionStatus(
-            accessibilityGranted = true,
+            usageStatsGranted = true,
             deviceAdminGranted = true,
             overlayGranted = true,
             vpnGranted = true,
@@ -160,7 +160,7 @@ class PermissionSetupViewModelTest {
     @Test
     fun `onNavigationConsumed resets navigation flag`() = runTest(testDispatcher) {
         every { permissionStatusProvider.getStatus() } returns permissionStatus(
-            accessibilityGranted = true,
+            usageStatsGranted = true,
             deviceAdminGranted = true,
             overlayGranted = true,
             vpnGranted = true,
@@ -182,9 +182,8 @@ class PermissionSetupViewModelTest {
 
     @Test
     fun `onContinueClicked succeeds even when batteryOptimizationIgnored is missing`() = runTest(testDispatcher) {
-        // ponytail: Battery optimization is optional/recommended, not a blocking gate.
         every { permissionStatusProvider.getStatus() } returns permissionStatus(
-            accessibilityGranted = true,
+            usageStatsGranted = true,
             deviceAdminGranted = true,
             overlayGranted = true,
             vpnGranted = true,
@@ -208,10 +207,8 @@ class PermissionSetupViewModelTest {
 
     @Test
     fun `already exempted battery optimization satisfies the gate without acknowledgement`() = runTest(testDispatcher) {
-        // Regression: an exempted device hides the battery GRANT button, so the acknowledgement can
-        // never be set — the gate must accept the real ignored state instead of deadlocking Continue.
         every { permissionStatusProvider.getStatus() } returns permissionStatus(
-            accessibilityGranted = true,
+            usageStatsGranted = true,
             deviceAdminGranted = true,
             overlayGranted = true,
             vpnGranted = true,
@@ -253,7 +250,7 @@ class PermissionSetupViewModelTest {
     @Test
     fun `when autostart is needed but not acknowledged allCriticalGranted is false`() = runTest(testDispatcher) {
         every { permissionStatusProvider.getStatus() } returns permissionStatus(
-            accessibilityGranted = true,
+            usageStatsGranted = true,
             deviceAdminGranted = true,
             overlayGranted = true,
             vpnGranted = true,
@@ -276,7 +273,7 @@ class PermissionSetupViewModelTest {
     @Test
     fun `when autostart is needed and acknowledged allCriticalGranted is true`() = runTest(testDispatcher) {
         every { permissionStatusProvider.getStatus() } returns permissionStatus(
-            accessibilityGranted = true,
+            usageStatsGranted = true,
             deviceAdminGranted = true,
             overlayGranted = true,
             vpnGranted = true,
@@ -295,7 +292,7 @@ class PermissionSetupViewModelTest {
         assertTrue(permissions.autostartAcknowledged)
         assertTrue(permissions.allCriticalGranted)
     }
-    
+
     @Test
     fun `onAutostartGranted saves setting and refreshes`() = runTest(testDispatcher) {
         viewModel = PermissionSetupViewModel(permissionStatusProvider, appSettingsRepository, context)
@@ -306,14 +303,14 @@ class PermissionSetupViewModelTest {
     }
 
     private fun permissionStatus(
-        accessibilityGranted: Boolean = false,
+        usageStatsGranted: Boolean = false,
         deviceAdminGranted: Boolean = false,
         overlayGranted: Boolean = false,
         batteryOptimizationIgnored: Boolean = false,
         vpnGranted: Boolean = false,
         notificationGranted: Boolean = false
     ) = AppPermissionStatus(
-        accessibilityGranted = accessibilityGranted,
+        usageStatsGranted = usageStatsGranted,
         deviceAdminGranted = deviceAdminGranted,
         overlayGranted = overlayGranted,
         batteryOptimizationIgnored = batteryOptimizationIgnored,
@@ -324,20 +321,18 @@ class PermissionSetupViewModelTest {
     @Test
     fun `refreshPermissionsDelayed calls refreshPermissions after delay`() = runTest(testDispatcher) {
         every { permissionStatusProvider.getStatus() } returns permissionStatus(
-            accessibilityGranted = true
+            usageStatsGranted = true
         )
         viewModel = PermissionSetupViewModel(permissionStatusProvider, appSettingsRepository, context)
-        
+
         viewModel.refreshPermissionsDelayed(1000L)
-        
-        // Before delay, state shouldn't change
+
         testDispatcher.scheduler.advanceTimeBy(500L)
-        assertFalse(viewModel.uiState.value.permissions.accessibilityGranted)
-        
-        // After delay, state should change
+        assertFalse(viewModel.uiState.value.permissions.usageStatsGranted)
+
         testDispatcher.scheduler.advanceTimeBy(501L)
         testDispatcher.scheduler.advanceUntilIdle()
-        assertTrue(viewModel.uiState.value.permissions.accessibilityGranted)
+        assertTrue(viewModel.uiState.value.permissions.usageStatsGranted)
     }
 
     @Test
@@ -345,20 +340,17 @@ class PermissionSetupViewModelTest {
         var statusCallCount = 0
         every { permissionStatusProvider.getStatus() } answers {
             statusCallCount++
-            permissionStatus(accessibilityGranted = true)
+            permissionStatus(usageStatsGranted = true)
         }
-        
+
         viewModel = PermissionSetupViewModel(permissionStatusProvider, appSettingsRepository, context)
-        
-        // Call delayed refresh
+
         viewModel.refreshPermissionsDelayed(1000L)
         testDispatcher.scheduler.advanceTimeBy(500L)
-        
-        // Call immediate refresh which should NOT cancel the delayed job
+
         viewModel.refreshPermissions()
         testDispatcher.scheduler.advanceUntilIdle()
-        
-        // Status should be called 4 times: 1 time from immediate refresh before cancellation, 3 times from delayed refresh
+
         assertEquals(4, statusCallCount)
     }
 
@@ -367,25 +359,22 @@ class PermissionSetupViewModelTest {
         var statusCallCount = 0
         every { permissionStatusProvider.getStatus() } answers {
             statusCallCount++
-            permissionStatus(accessibilityGranted = true)
+            permissionStatus(usageStatsGranted = true)
         }
-        
+
         viewModel = PermissionSetupViewModel(permissionStatusProvider, appSettingsRepository, context)
-        
-        // Call multiple delayed refreshes
-        viewModel.refreshPermissionsDelayed(1000L)
-        testDispatcher.scheduler.advanceTimeBy(500L)
-        
+
         viewModel.refreshPermissionsDelayed(1000L)
         testDispatcher.scheduler.advanceTimeBy(500L)
 
         viewModel.refreshPermissionsDelayed(1000L)
-        
-        // Advance time to complete the last delay
+        testDispatcher.scheduler.advanceTimeBy(500L)
+
+        viewModel.refreshPermissionsDelayed(1000L)
+
         testDispatcher.scheduler.advanceTimeBy(1001L)
         testDispatcher.scheduler.advanceUntilIdle()
-        
-        // Status should be called 3 times (from the retry loop of the single delayed job)
+
         assertEquals(3, statusCallCount)
     }
 }

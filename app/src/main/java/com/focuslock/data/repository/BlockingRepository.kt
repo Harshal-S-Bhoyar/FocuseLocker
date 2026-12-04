@@ -11,7 +11,12 @@ import com.focuslock.data.local.entity.CategoryKey
 import com.focuslock.domain.model.BlockedCategory
 import com.focuslock.domain.model.BlockedKeyword
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -22,6 +27,9 @@ import javax.inject.Singleton
 
 // ponytail: [cap is product judgment against over-blocking, not a technical ceiling; single owner for UI + enforcement]
 const val MAX_KEYWORDS = 50
+
+// ponytail: 60s re-subscribe refreshes the SQL expiry cutoff; ceiling is up to 1 min of stale enforcement.
+private const val AUTO_BLOCK_EXPIRY_RECHECK_MS = 60_000L
 
 @Singleton
 class BlockingRepository @Inject constructor(
@@ -57,11 +65,13 @@ class BlockingRepository @Inject constructor(
                 createdAt = System.currentTimeMillis()
             )
         )
+        domainDao.clearCleanCache()
         return Result.success(Unit)
     }
 
     suspend fun removeKeyword(keywordId: Long) {
         keywordDao.deleteKeyword(keywordId)
+        domainDao.clearCleanCache()
     }
 
     suspend fun getKeywordCount(): Int = keywordDao.getKeywordCount()
@@ -94,6 +104,20 @@ class BlockingRepository @Inject constructor(
         return domainDao.getActiveBlockedDomainListFlow()
     }
 
+    @androidx.annotation.VisibleForTesting
+    internal var clock: () -> Long = { System.currentTimeMillis() }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun getAutoBlockedDomainsFlow(): Flow<List<String>> {
+        return flow {
+            while (true) {
+                emit(Unit)
+                delay(AUTO_BLOCK_EXPIRY_RECHECK_MS)
+            }
+        }.flatMapLatest { domainDao.getAutoBlockedDomainListFlow(clock()) }
+            .distinctUntilChanged()
+    }
+
     suspend fun getDomainsByCategories(categoryKeys: List<String>): List<String> {
         return domainDao.getDomainsByCategories(categoryKeys)
     }
@@ -104,17 +128,16 @@ class BlockingRepository @Inject constructor(
     }
 
     suspend fun getCachedDomainStatus(domain: String, categoryKeys: List<String> = emptyList()): String? = withContext(Dispatchers.IO) {
-        if (categoryKeys.isEmpty()) {
-            return@withContext domainDao.findActiveDomain(domain)?.blockStatus
-        }
-        return@withContext domainDao.findActiveDomainByCategories(domain, categoryKeys)?.blockStatus
+        // ponytail: empty category selection still allows AUTO_BLOCKED hits, never unselected curated rows
+        val scopedKeys = categoryKeys.filter { it.isNotBlank() }.ifEmpty { listOf(CategoryKey.AUTO_BLOCKED) }
+        return@withContext domainDao.findActiveDomainByCategories(domain, scopedKeys)?.blockStatus
     }
 
     suspend fun addAutoBlockedDomain(domain: String, keyword: String, blockStatus: String, expiresAt: Long?) = withContext(Dispatchers.IO) {
-        domainDao.upsertDomain(
+        domainDao.upsertAutoBlockedDomain(
             BlockedDomainEntity(
                 domain = domain,
-                categoryKey = "AUTO_BLOCKED",
+                categoryKey = CategoryKey.AUTO_BLOCKED,
                 isAutoBlocked = true,
                 matchedKeyword = keyword,
                 autoBlockedAt = System.currentTimeMillis(),

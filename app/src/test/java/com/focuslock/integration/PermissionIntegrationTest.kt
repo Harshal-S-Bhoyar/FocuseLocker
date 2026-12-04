@@ -74,7 +74,7 @@ class PermissionIntegrationTest {
     }
 
     @Test
-    fun `Integration - Boot with active session and missing accessibility triggers enforcement overlay`() = runTest {
+    fun `Integration - Boot with active session and missing usage access triggers enforcement overlay`() = runTest {
         // 1. Setup Environment State
         val bootIntent = Intent(Intent.ACTION_BOOT_COMPLETED)
         val activeSession = Session(
@@ -89,8 +89,10 @@ class PermissionIntegrationTest {
 
         // Mock database and system permissions
         coEvery { sessionRepository.getActiveSessionSync() } returns activeSession
-        every { PermissionChecker.isAccessibilityServiceEnabled(any<Context>()) } returns false // Accessibility killed by OS
-        every { PermissionChecker.isOverlayPermissionGranted(any<Context>()) } returns true     // Overlay still available
+        every { PermissionChecker.isUsageAccessGranted(any<Context>()) } returns false
+        every { PermissionChecker.isOverlayPermissionGranted(any<Context>()) } returns true
+        every { PermissionChecker.isDeviceAdminEnabled(any<Context>()) } returns true
+        every { PermissionChecker.isVpnPermissionGranted(any<Context>()) } returns true
 
         // 2. Trigger Boot sequence
         bootReceiver.processBootIntent(context, bootIntent)
@@ -103,20 +105,20 @@ class PermissionIntegrationTest {
         // B. Verify runtime started
         verify { sessionRuntimeController.startRuntime(any()) }
 
-        // C. Verify Watchdog & Enforcement services were launched
+        // C. Watchdog startup delegates through startRuntime(); BootReceiver launches PermissionEnforcementService directly
         val shadowApp = Shadows.shadowOf(context as android.app.Application)
         val startedServices = mutableListOf<Intent>()
         var s = shadowApp.nextStartedService
-        while(s != null) {
+        while (s != null) {
             startedServices.add(s)
             s = shadowApp.nextStartedService
         }
 
         val watchdogIntent = startedServices.find { it.component?.className == "com.focuslock.service.watchdog.PermissionWatchdogService" }
-        assertNotNull("System must launch PermissionWatchdogService on boot", watchdogIntent)
-        
+        assertNull("BootReceiver must delegate PermissionWatchdogService to startRuntime()", watchdogIntent)
+
         val overlayIntent = startedServices.find { it.component?.className == "com.focuslock.service.overlay.PermissionEnforcementService" }
-        assertNotNull("System must launch PermissionEnforcementService because accessibility is disabled", overlayIntent)
+        assertNotNull("System must launch PermissionEnforcementService because usage access is disabled", overlayIntent)
         assertEquals("com.focuslock.action.START_ENFORCEMENT", overlayIntent?.action)
     }
 }

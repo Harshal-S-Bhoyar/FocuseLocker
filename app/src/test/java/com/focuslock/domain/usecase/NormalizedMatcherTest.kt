@@ -48,4 +48,15 @@ class NormalizedMatcherTest {
         assertEquals("cafe au lait", NormalizedMatcher.normalize("  Café   au lait  "))
         assertTrue(NormalizedMatcher.matches("café", "CAFE"))
     }
+
+    @Test
+    fun `test matchesHostLabels enforces per-label boundary for short keywords`() {
+        assertTrue(NormalizedMatcher.matchesHostLabels("bet", "play.bet.com"))
+        assertTrue(NormalizedMatcher.matchesHostLabels("bet", "bet.com"))
+        assertTrue(NormalizedMatcher.matchesHostLabels("bet", "best-bet.com"))
+        assertTrue(NormalizedMatcher.matchesHostLabels("bet", "my_bet_site.com"))
+        assertFalse(NormalizedMatcher.matchesHostLabels("bet", "alphabet.com"))
+        assertFalse(NormalizedMatcher.matchesHostLabels("ass", "class.com"))
+        assertTrue(NormalizedMatcher.matchesHostLabels("casino", "my.cas-ino.example.com"))
+    }
 }

@@ -134,3 +134,18 @@ ehthumbs.db
 # .opencode/node_modules is already covered by .opencode/.gitignore.
 .verification/*.log
 .gravitas/sessions/
+*.in
+GATES-bflow-global.md
+install_bflow_global.py
+.kiro 
+.loop
+GATES-review-fixes.md
+GATES-review-round2.md
+GATES-opencode-working-memory-fix.md
+.swarm/hnsw.*
+.swarm/schema.sql
+
+# --- Local Memory DB & Gate Ledgers ---
+data/state_store.db/
+GATES.md
+GATES-*.md

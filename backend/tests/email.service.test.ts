@@ -1,3 +1,4 @@
+import { BrevoError, BrevoTimeoutError } from "@getbrevo/brevo";
 import { EmailService } from "../src/services/email.service";
 
 describe("EmailService", () => {
@@ -101,5 +102,77 @@ describe("EmailService", () => {
     const service = serviceWithSender(sender);
 
     await expect(service.sendUnlockOtp(email, otp)).resolves.toBe(false);
+  });
+
+  it("should log statusCode, code, and scrubbed body.message for BrevoError", async () => {
+    const sender = jest.fn().mockRejectedValue(
+      new BrevoError({
+        statusCode: 401,
+        body: {
+          code: "unauthorized",
+          message: `Unrecognised IP for ${email} with code ${otp}`,
+        },
+        cause: `secret-cause-${email}-${otp}`,
+      })
+    );
+    const errorSpy = jest.spyOn(console, "error").mockImplementation();
+
+    try {
+      const service = serviceWithSender(sender);
+      await expect(service.sendVerificationOtp(email, otp)).resolves.toBe(false);
+
+      const output = errorSpy.mock.calls.flat().join(" ");
+      expect(output).toContain("statusCode=401");
+      expect(output).toContain("code=unauthorized");
+      expect(output).toContain("[redacted-email]");
+      expect(output).toContain("[redacted-otp]");
+      expect(output).not.toContain(email);
+      expect(output).not.toContain(otp);
+      expect(output).not.toContain("secret-cause");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("should log BrevoTimeoutError safely without exposing cause or PII", async () => {
+    const sender = jest.fn().mockRejectedValue(
+      new BrevoTimeoutError(`Timeout for ${email}`, {
+        cause: new Error(`socket timeout for ${email} ${otp}`),
+      })
+    );
+    const errorSpy = jest.spyOn(console, "error").mockImplementation();
+
+    try {
+      const service = serviceWithSender(sender);
+      await expect(service.sendUnlockOtp(email, otp)).resolves.toBe(false);
+
+      const output = errorSpy.mock.calls.flat().join(" ");
+      expect(output).toContain("BrevoTimeoutError");
+      expect(output).not.toContain(email);
+      expect(output).not.toContain(otp);
+      expect(output).not.toContain("socket timeout");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("should log generic Error name and Node code without exposing error.message", async () => {
+    const networkError = Object.assign(new Error(`ENOTFOUND for ${email} ${otp}`), {
+      code: "ENOTFOUND",
+    });
+    const sender = jest.fn().mockRejectedValue(networkError);
+    const errorSpy = jest.spyOn(console, "error").mockImplementation();
+
+    try {
+      const service = serviceWithSender(sender);
+      await expect(service.sendVerificationOtp(email, otp)).resolves.toBe(false);
+
+      const output = errorSpy.mock.calls.flat().join(" ");
+      expect(output).toContain("Error, code=ENOTFOUND");
+      expect(output).not.toContain(email);
+      expect(output).not.toContain(otp);
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });

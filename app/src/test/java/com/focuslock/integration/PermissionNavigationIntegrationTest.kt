@@ -58,7 +58,7 @@ class PermissionNavigationIntegrationTest {
     fun `navigating to settings and back updates permissions and resolves correctly without multiple delay loops`() = runTest(testDispatcher) {
         var statusCallCount = 0
         var status = AppPermissionStatus(
-            accessibilityGranted = false,
+            usageStatsGranted = false,
             deviceAdminGranted = true,
             overlayGranted = true,
             batteryOptimizationIgnored = true,
@@ -95,7 +95,7 @@ class PermissionNavigationIntegrationTest {
         testDispatcher.scheduler.advanceTimeBy(500L)
 
         // This time they granted it
-        status = status.copy(accessibilityGranted = true)
+        status = status.copy(usageStatsGranted = true)
 
         // They return to app, onResume triggers immediate refresh
         viewModel.refreshPermissions()

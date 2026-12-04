@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.focuslock.data.local.FocusDatabase
 import com.focuslock.data.repository.AppSettingsRepository
+import com.focuslock.data.repository.ScheduleRepository
 import com.focuslock.data.repository.SessionRepository
 import com.focuslock.data.repository.TrustedContactRepository
 import com.focuslock.domain.usecase.CheckOnboardingStatusUseCase
@@ -41,11 +42,13 @@ class OnboardingFunctionalTest {
         appSettingsRepository = AppSettingsRepository(db.appSettingDao())
         trustedContactRepository = TrustedContactRepository(db.trustedContactDao(), mockApi)
         sessionRepository = SessionRepository(db.sessionDao())
+        val scheduleRepository = ScheduleRepository(db.scheduleDao(), db.appSettingDao())
 
         checkOnboardingStatusUseCase = CheckOnboardingStatusUseCase(
             appSettingsRepository = appSettingsRepository,
             trustedContactRepository = trustedContactRepository,
-            sessionRepository = sessionRepository
+            sessionRepository = sessionRepository,
+            scheduleRepository = scheduleRepository
         )
     }
 

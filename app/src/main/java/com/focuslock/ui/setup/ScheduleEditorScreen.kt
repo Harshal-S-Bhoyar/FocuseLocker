@@ -27,11 +27,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,6 +53,7 @@ import java.util.Locale
 fun ScheduleEditorScreen(
     onDone: (Boolean) -> Unit,
     showSwitch: Boolean = false,
+    onArmed: () -> Unit = {},
     viewModel: ScheduleEditorViewModel = hiltViewModel()
 ) {
     val windows by viewModel.windows.collectAsStateWithLifecycle()
@@ -59,6 +62,28 @@ fun ScheduleEditorScreen(
     val isContactLoaded by viewModel.isContactLoaded.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
     val notice by viewModel.notice.collectAsStateWithLifecycle()
+    val isArming by viewModel.isArming.collectAsStateWithLifecycle()
+    val armOutcome by viewModel.armOutcome.collectAsStateWithLifecycle()
+
+    var showArmDialog by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(armOutcome) {
+        when (armOutcome) {
+            ScheduleArmOutcome.ArmedIdle,
+            is ScheduleArmOutcome.LiveWindow -> {
+                showArmDialog = false
+                viewModel.consumeArmOutcome()
+                onArmed()
+            }
+            ScheduleArmOutcome.Failed,
+            ScheduleArmOutcome.ActivationFailed -> {
+                showArmDialog = false
+                viewModel.consumeArmOutcome()
+            }
+            ScheduleArmOutcome.ArmInFlight,
+            null -> Unit
+        }
+    }
 
     var dialogDay by remember { mutableIntStateOf(1) }
     var dialogId by remember { mutableLongStateOf(0L) }
@@ -106,8 +131,15 @@ fun ScheduleEditorScreen(
         bottomBar = {
             com.focuslock.ui.components.PrimaryButton(
                 label = stringResource(R.string.schedule_done),
-                enabled = isContactLoaded,
-                onClick = { onDone(hasVerifiedContact) },
+                enabled = isContactLoaded && !isArming,
+                onClick = {
+                    if (showSwitch || !hasVerifiedContact) {
+                        onDone(hasVerifiedContact)
+                    } else {
+                        viewModel.clearError()
+                        showArmDialog = true
+                    }
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(dimensionResource(R.dimen.spacing_lg))
@@ -221,7 +253,7 @@ fun ScheduleEditorScreen(
     }
 
     if (dialogOpen) {
-        val dialogError by viewModel.error.collectAsStateWithLifecycle()
+        val dialogError = error
         AlertDialog(
             onDismissRequest = {
                 dialogOpen = false
@@ -319,6 +351,32 @@ fun ScheduleEditorScreen(
                     dialogOpen = false
                     viewModel.clearError()
                 }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
+    }
+
+    if (showArmDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                if (!isArming) showArmDialog = false
+            },
+            title = { Text(stringResource(R.string.schedule_arm_dialog_title)) },
+            text = { Text(stringResource(R.string.schedule_arm_dialog_message)) },
+            confirmButton = {
+                TextButton(
+                    enabled = !isArming,
+                    onClick = { viewModel.startArming() }
+                ) {
+                    Text(stringResource(R.string.ok))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isArming,
+                    onClick = { showArmDialog = false }
+                ) {
                     Text(stringResource(R.string.cancel))
                 }
             }

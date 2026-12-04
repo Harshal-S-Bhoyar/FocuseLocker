@@ -29,7 +29,6 @@ class AppSettingsRepository @Inject constructor(
         val defaults = listOf(
             AppSettingEntity(AppSettingKey.ONBOARDING_COMPLETE, "false"),
             AppSettingEntity(AppSettingKey.DEVICE_ADMIN_ACTIVE, "false"),
-            AppSettingEntity(AppSettingKey.ACCESSIBILITY_ACTIVE, "false"),
             AppSettingEntity(AppSettingKey.VPN_ACTIVE, "false"),
             AppSettingEntity(AppSettingKey.FIRST_INSTALL_DATE, System.currentTimeMillis().toString())
         )

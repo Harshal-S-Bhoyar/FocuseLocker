@@ -55,9 +55,9 @@ class FirstTimeFlowTest {
     }
 
     @Test
-    fun `guard contact returns to schedule confirm`() {
+    fun `guard contact returns to schedule editor`() {
         val nav = verifyNav(0L)
-        assertEquals(Screen.ScheduleConfirm.route, nav.dest)
+        assertEquals(Screen.ScheduleEditor.route, nav.dest)
         assertEquals(Screen.CategorySelection.route, nav.popUpTo)
     }
 

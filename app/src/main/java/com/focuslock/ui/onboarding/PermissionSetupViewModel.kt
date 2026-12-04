@@ -1,26 +1,26 @@
 package com.focuslock.ui.onboarding
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.focuslock.domain.permission.AppPermissionStatusProvider
 import com.focuslock.data.repository.AppSettingsRepository
+import com.focuslock.domain.permission.AppPermissionStatusProvider
+import com.focuslock.util.OemAutostartHelper
+import com.focuslock.util.OemBatteryOptimizationHelper
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.Job
-import javax.inject.Inject
-import android.content.Context
-import dagger.hilt.android.qualifiers.ApplicationContext
-import com.focuslock.util.OemAutostartHelper
-import com.focuslock.util.OemBatteryOptimizationHelper
 import timber.log.Timber
+import javax.inject.Inject
 
 data class PermissionState(
-    val accessibilityGranted: Boolean = false,
+    val usageStatsGranted: Boolean = false,
     val deviceAdminGranted: Boolean = false,
     val overlayGranted: Boolean = false,
     val batteryOptimizationIgnored: Boolean = false,
@@ -32,12 +32,9 @@ data class PermissionState(
     val batteryOptimizationAcknowledged: Boolean = false
 ) {
     val allCriticalGranted: Boolean
-        get() = accessibilityGranted && deviceAdminGranted && overlayGranted && vpnGranted &&
-                (!hasAutostartIntent || autostartAcknowledged) &&
-                // Battery optimization only gates while it is actually still on: an already exempted
-                // device hides the battery row's GRANT button, so the acknowledgement flag can never be
-                // set and Continue deadlocked forever. The real ignored state satisfies the gate.
-                (!hasBatteryOptimizationIntent || batteryOptimizationIgnored || batteryOptimizationAcknowledged)
+        get() = usageStatsGranted && deviceAdminGranted && overlayGranted && vpnGranted &&
+            (!hasAutostartIntent || autostartAcknowledged) &&
+            (!hasBatteryOptimizationIntent || batteryOptimizationIgnored || batteryOptimizationAcknowledged)
 }
 
 data class PermissionSetupUiState(
@@ -60,17 +57,13 @@ class PermissionSetupViewModel @Inject constructor(
     fun refreshPermissions() {
         Timber.d("PermissionSetupViewModel: refreshPermissions() called")
         refreshJob?.cancel()
-        // ponytail: don't cancel delayJob here — launcher callbacks schedule delayed
-        // re-reads that must survive the ON_RESUME immediate read
         refreshJob = viewModelScope.launch {
-            // ponytail: retry loop — OS permission state can lag 1-2s after Settings return.
-            // ceiling: 3 attempts × 800ms = 2.4s max. upgrade: ContentObserver on Settings.Secure
             repeat(3) { attempt ->
                 val status = permissionStatusProvider.getStatus()
                 val autostartAck = appSettingsRepository.getSetting("autostart_acknowledged").firstOrNull() == "true"
                 val batteryAck = appSettingsRepository.getSetting("battery_optimization_acknowledged").firstOrNull() == "true"
                 val permissions = PermissionState(
-                    accessibilityGranted = status.accessibilityGranted,
+                    usageStatsGranted = status.usageStatsGranted,
                     deviceAdminGranted = status.deviceAdminGranted,
                     overlayGranted = status.overlayGranted,
                     batteryOptimizationIgnored = status.batteryOptimizationIgnored,
@@ -93,7 +86,6 @@ class PermissionSetupViewModel @Inject constructor(
     fun refreshPermissionsDelayed(delayMs: Long = 1500L) {
         Timber.d("PermissionSetupViewModel: refreshPermissionsDelayed() called with delayMs=$delayMs")
         delayJob?.cancel()
-        // ponytail: don't cancel refreshJob — let both immediate and delayed reads coexist
         delayJob = viewModelScope.launch {
             delay(delayMs)
             refreshPermissions()

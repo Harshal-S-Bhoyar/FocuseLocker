@@ -15,7 +15,8 @@ class PermissionCheckerTest {
     @Test
     fun testPermissionCheckers_doNotCrash() {
         val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
-        PermissionChecker.isAccessibilityServiceEnabled(ctx)
+        PermissionChecker.isUsageAccessGranted(ctx)
+        PermissionChecker.isPrivateDnsActive(ctx)
         PermissionChecker.isDeviceAdminEnabled(ctx)
         PermissionChecker.isOverlayPermissionGranted(ctx)
         PermissionChecker.isBatteryOptimizationIgnored(ctx)

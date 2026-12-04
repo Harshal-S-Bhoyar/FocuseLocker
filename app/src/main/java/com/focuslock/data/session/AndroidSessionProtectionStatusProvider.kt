@@ -15,8 +15,10 @@ class AndroidSessionProtectionStatusProvider @Inject constructor(
 
     override fun getStatus(): SessionProtectionStatus = SessionProtectionStatus(
         vpnPermissionGranted = PermissionChecker.isVpnPermissionGranted(context),
-        accessibilityEnabled = PermissionChecker.isAccessibilityServiceEnabled(context),
+        usageStatsGranted = PermissionChecker.isUsageAccessGranted(context),
         deviceAdminEnabled = PermissionChecker.isDeviceAdminEnabled(context),
-        batteryOptimizationIgnored = PermissionChecker.isBatteryOptimizationIgnored(context)
+        batteryOptimizationIgnored = PermissionChecker.isBatteryOptimizationIgnored(context),
+        privateDnsActive = PermissionChecker.isPrivateDnsActive(context),
+        overlayPermissionGranted = PermissionChecker.isOverlayPermissionGranted(context)
     )
 }

@@ -43,10 +43,10 @@ class RequestUnlockUseCase @Inject constructor(
                 Result.success(requestId)
             } else {
                 // Step 3b: Backend responded but reported failure (e.g., Brevo error).
+                val err = result.exceptionOrNull() ?: Exception("Backend failed to send OTP email.")
+                timber.log.Timber.e(err, "RequestUnlock failed during backend call")
                 unlockRepository.updateStatus(requestId, UnlockRequestStatus.FAILED)
-                Result.failure(
-                    result.exceptionOrNull() ?: Exception("Backend failed to send OTP email.")
-                )
+                Result.failure(err)
             }
         } catch (e: Exception) {
             timber.log.Timber.e(e, "Network exception during request unlock")

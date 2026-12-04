@@ -1,5 +1,22 @@
 {
   "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "omniroute": {
+      "name": "OmniRoute",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:20128/v1"
+      },
+      "models": {
+        "antigravity/gemini-4-hydrogen-high": {
+          "name": "4-hydrogen-high"
+        },
+        "antigravity/gemini-4-hydrogen-xhigh": {
+          "name": "4-hydrogen-xhigh"
+        }
+      }
+    }
+  },
   "permissions": [
     {
       "action": "shell",
@@ -24,6 +41,21 @@
     {
       "action": "shell",
       "resource": "grep *",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "rtk git status*",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "rtk git diff*",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "rtk git log*",
       "effect": "allow"
     },
     {

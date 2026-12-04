@@ -3,6 +3,7 @@ package com.focuslock.worker
 import android.content.Context
 import androidx.hilt.work.HiltWorker
 import androidx.work.CoroutineWorker
+import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.focuslock.data.repository.ScheduleRepository
 import com.focuslock.data.worker.ScheduleAlarmScheduler
@@ -51,10 +52,17 @@ class ScheduleCheckWorker @AssistedInject constructor(
         }
     }
 
+    override suspend fun getForegroundInfo(): ForegroundInfo =
+        notificationManager.getScheduleCheckForegroundInfo()
+
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        if (runAttemptCount >= 5) {
+            Timber.e("ScheduleCheckWorker: max retries (%d) exceeded, failing", runAttemptCount)
+            return@withContext Result.failure()
+        }
         try {
-            runCheck(LocalDateTime.now())
-            Result.success()
+            val passed = runCheck(LocalDateTime.now()) { LocalDateTime.now() }
+            if (passed) Result.success() else Result.retry()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -65,79 +73,123 @@ class ScheduleCheckWorker @AssistedInject constructor(
         }
     }
 
-    internal suspend fun runCheck(now: LocalDateTime) {
+    internal suspend fun runCheck(
+        now: LocalDateTime,
+        nowProvider: () -> LocalDateTime = { now }
+    ): Boolean {
         val weekdayIso = now.dayOfWeek.value
         val minutesNow = now.hour * 60 + now.minute
         val today = now.toLocalDate()
         if (!scheduleRepository.isScheduleEnabledSync()) {
             Timber.d("ScheduleCheckWorker: schedule paused, skipping.")
-            return
+            return true
         }
         // Occurrence key computed before the permission gate so permission-dead
         // ticks can back off per occurrence. Enabled gate stays first.
-        val windows = scheduleRepository.getWindowsSync()
-        runCatching { scheduleAlarmScheduler.scheduleNext(windows, now) }
-            .onFailure { Timber.e(it, "ScheduleCheckWorker: alarm reschedule failed") }
-        val accessibilityOk = PermissionChecker.isAccessibilityServiceEnabled(applicationContext)
+        val windows = scheduleRepository.withScheduleLock {
+            if (!scheduleRepository.isScheduleEnabledSync()) {
+                return@withScheduleLock null
+            }
+            val currentWindows = scheduleRepository.getWindowsSync()
+            runCatching { scheduleAlarmScheduler.scheduleNext(currentWindows, now) }
+                .onFailure { Timber.e(it, "ScheduleCheckWorker: alarm reschedule failed") }
+            currentWindows
+        } ?: run {
+            Timber.d("ScheduleCheckWorker: schedule paused before alarm reschedule, skipping.")
+            return true
+        }
+        val usageAccessOk = PermissionChecker.isUsageAccessGranted(applicationContext)
         val overlayOk = PermissionChecker.isOverlayPermissionGranted(applicationContext)
+        val deviceAdminOk = PermissionChecker.isDeviceAdminEnabled(applicationContext)
+        val vpnOk = PermissionChecker.isVpnPermissionGranted(applicationContext)
+        val permissionsOk = usageAccessOk && overlayOk && deviceAdminOk && vpnOk
         // Clear the dedupe key on recovery, or a second loss in the same occurrence
         // never re-posts.
-        if (accessibilityOk && overlayOk) lastPermissionEnforcementKey = null
+        if (permissionsOk) lastPermissionEnforcementKey = null
         val due = scheduleEngine.dueWindow(windows, weekdayIso, minutesNow)
-        if (due == null) {
-            if (!accessibilityOk || !overlayOk) {
-                val idleKey = "idle:$today"
-                if (lastPermissionEnforcementKey == idleKey) {
-                    Timber.d("ScheduleCheckWorker: enforcement already started for $idleKey, skipping.")
-                    return
-                }
-                lastPermissionEnforcementKey = idleKey
-                Timber.w("ScheduleCheckWorker: permissions lost (accessibility=$accessibilityOk overlay=$overlayOk), routing to repair; skipping activation.")
-                PermissionEnforcementService.start(applicationContext)
-            }
-            return
-        }
-        val occurrenceKey = scheduleEngine.occurrenceKey(due, weekdayIso, today)
-        if (!accessibilityOk || !overlayOk) {
+        val occurrenceKey = if (due == null) "idle:$today" else scheduleEngine.occurrenceKey(due, weekdayIso, today)
+        if (!permissionsOk) {
             if (lastPermissionEnforcementKey == occurrenceKey) {
                 Timber.d("ScheduleCheckWorker: enforcement already started for $occurrenceKey, skipping.")
-                return
+                return true
             }
-            lastPermissionEnforcementKey = occurrenceKey
-            Timber.w("ScheduleCheckWorker: permissions lost (accessibility=$accessibilityOk overlay=$overlayOk), routing to repair; skipping activation.")
-            PermissionEnforcementService.start(applicationContext)
-            return
+            Timber.w("ScheduleCheckWorker: permissions lost (usageAccess=$usageAccessOk overlay=$overlayOk deviceAdmin=$deviceAdminOk vpn=$vpnOk), routing to repair; skipping activation.")
+            val dispatched = PermissionEnforcementService.start(applicationContext)
+            if (dispatched) {
+                lastPermissionEnforcementKey = occurrenceKey
+            } else {
+                Timber.w("ScheduleCheckWorker: repair dispatch failed for $occurrenceKey; keeping key eligible for retry.")
+            }
+            return dispatched
         }
+        if (due == null) return true
         // Exact remaining, not rounded minutes: a session started one second before the window
         // end must not outlive the boundary and block the adjacent window.
         val remainingMillis = scheduleEngine.remainingMillis(due, now)
-        if (remainingMillis < ActivateSessionUseCase.MIN_DURATION_MILLIS) return
+        if (remainingMillis < ActivateSessionUseCase.MIN_DURATION_MILLIS) return true
         if (scheduleRepository.getLastFiredSchedule() == occurrenceKey) {
             Timber.d("ScheduleCheckWorker: duplicate occurrence, skipping.")
-            return
+            return true
         }
         val nowMs = clockMillis()
         if (lastLiveWinsKey == occurrenceKey && nowMs - lastLiveWinsAtMillis < LIVE_RETRY_SUPPRESS_MILLIS) {
             Timber.d("ScheduleCheckWorker: live-session retry suppressed within window.")
-            return
+            return true
         }
-        when (val result = activateSessionUseCase(remainingMillis)) {
-            is ActivationResult.Activated -> {
-                if (lastLiveWinsKey == occurrenceKey) {
-                    lastLiveWinsKey = null
-                    lastLiveWinsAtMillis = 0L
+        return scheduleRepository.withScheduleLock {
+            if (!scheduleRepository.isScheduleEnabledSync()) {
+                Timber.d("ScheduleCheckWorker: schedule disabled before activation, skipping.")
+                return@withScheduleLock true
+            }
+            val activationNow = nowProvider()
+            val currentWindows = scheduleRepository.getWindowsSync()
+            val activeWeekdayIso = activationNow.dayOfWeek.value
+            val activeMinutesNow = activationNow.hour * 60 + activationNow.minute
+            val activeDue = scheduleEngine.dueWindow(currentWindows, activeWeekdayIso, activeMinutesNow)
+                ?: return@withScheduleLock true
+            val activeOccurrenceKey = scheduleEngine.occurrenceKey(activeDue, activeWeekdayIso, activationNow.toLocalDate())
+            if (scheduleRepository.getLastFiredSchedule() == activeOccurrenceKey) {
+                Timber.d("ScheduleCheckWorker: duplicate occurrence inside lock, skipping.")
+                return@withScheduleLock true
+            }
+            val activeRemainingMillis = scheduleEngine.remainingMillis(activeDue, activationNow)
+            if (activeRemainingMillis < ActivateSessionUseCase.MIN_DURATION_MILLIS) {
+                return@withScheduleLock true
+            }
+            val lockNowMs = clockMillis()
+            if (lastLiveWinsKey == activeOccurrenceKey && lockNowMs - lastLiveWinsAtMillis < LIVE_RETRY_SUPPRESS_MILLIS) {
+                Timber.d("ScheduleCheckWorker: live-session retry suppressed within window.")
+                return@withScheduleLock true
+            }
+            val cooldownEndsAt = scheduleRepository.getScheduleUnlockCooldownEndsAtSync()
+            val emergencyEndsAt = scheduleRepository.getScheduleEmergencyEndsAtSync()
+            if ((cooldownEndsAt != null && cooldownEndsAt > lockNowMs) ||
+                (emergencyEndsAt != null && emergencyEndsAt > lockNowMs)
+            ) {
+                Timber.d("ScheduleCheckWorker: unlock cooldown/emergency bypass active, skipping activation.")
+                return@withScheduleLock true
+            }
+            when (val result = activateSessionUseCase(activeRemainingMillis)) {
+                is ActivationResult.Activated -> {
+                    if (lastLiveWinsKey == activeOccurrenceKey) {
+                        lastLiveWinsKey = null
+                        lastLiveWinsAtMillis = 0L
+                    }
+                    scheduleRepository.setLastFiredSchedule(activeOccurrenceKey)
+                    notificationManager.notifyScheduleFired(formatRule(activeDue.weekday, activeDue.startMinutes))
+                    true
                 }
-                scheduleRepository.setLastFiredSchedule(occurrenceKey)
-                notificationManager.notifyScheduleFired(formatRule(due.weekday, due.startMinutes))
-            }
-            is ActivationResult.AlreadyActive -> {
-                // A live session covers this occurrence: back off this key, keep the notice silent.
-                lastLiveWinsKey = occurrenceKey
-                lastLiveWinsAtMillis = nowMs
-                Timber.d("ScheduleCheckWorker: activation skipped, a session is already active.")
-            }
-            is ActivationResult.Failed -> {
-                Timber.e(result.error, "ScheduleCheckWorker: activation skipped.")
+                is ActivationResult.AlreadyActive -> {
+                    // A live session covers this occurrence: back off this key, keep the notice silent.
+                    lastLiveWinsKey = activeOccurrenceKey
+                    lastLiveWinsAtMillis = lockNowMs
+                    Timber.d("ScheduleCheckWorker: activation skipped, a session is already active.")
+                    true
+                }
+                is ActivationResult.Failed -> {
+                    Timber.e(result.error, "ScheduleCheckWorker: activation failed, retrying.")
+                    false
+                }
             }
         }
     }

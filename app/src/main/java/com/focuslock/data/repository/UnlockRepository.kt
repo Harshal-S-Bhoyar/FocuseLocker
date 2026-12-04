@@ -89,6 +89,7 @@ class UnlockRepository @Inject constructor(
             val response = api.verifyUnlockOtp(request)
             Result.success(response.valid)
         } catch (e: Exception) {
+            timber.log.Timber.e(e, "Failed to verify unlock OTP")
             Result.failure(e)
         }
     }
@@ -105,6 +106,7 @@ class UnlockRepository @Inject constructor(
             val response = api.requestUnlock(request)
             Result.success(response.success)
         } catch (e: Exception) {
+            timber.log.Timber.e(e, "Failed to send unlock request to trusted contact")
             Result.failure(e)
         }
     }

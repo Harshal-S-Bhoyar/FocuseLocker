@@ -80,6 +80,9 @@ class ScheduleEditorViewModelTest {
         every { repository.getWindows() } returns stored
         every { repository.isScheduleEnabled() } returns MutableStateFlow(false)
         coEvery { repository.getWindowsSync() } answers { stored.value }
+        coEvery { repository.withScheduleLock(any<suspend () -> Any?>()) } coAnswers {
+            firstArg<suspend () -> Any?>().invoke()
+        }
         coEvery { hasVerifiedContactUseCase() } returns true
         coEvery { repository.upsertWindow(any()) } answers {
             val w = firstArg<ScheduleWindowEntity>().copy(id = 1L)
@@ -347,5 +350,63 @@ class ScheduleEditorViewModelTest {
         assertTrue("pausing must explain the live session survives: $notice", notice.contains("paused for upcoming sessions"))
         assertTrue(notice.contains("finish at 13:15"))
         coVerify(exactly = 0) { reconcileScheduledSessionUseCase(any()) }
+    }
+
+    @Test
+    fun `startArming reads fresh time after storage and scheduling work`() = runTest(testDispatcher) {
+        val windowEnd = LocalDateTime.of(2026, 10, 13, 13, 0)
+        val startMin = 12 * 60
+        val endMin = 13 * 60
+        stored.value = listOf(ScheduleWindowEntity(id = 1L, weekday = now.dayOfWeek.value, startMinutes = startMin, endMinutes = endMin))
+        var clockNow = LocalDateTime.of(2026, 10, 13, 12, 30)
+        viewModel.clock = { clockNow }
+        coEvery { appSettingsRepository.setOnboardingComplete() } coAnswers {
+            clockNow = LocalDateTime.of(2026, 10, 13, 12, 45)
+        }
+        coEvery { activateSessionUseCase(any()) } returns ActivationResult.Activated(9L, epoch(windowEnd))
+
+        viewModel.startArming()
+        advanceUntilIdle()
+
+        val expectedRemaining = 15 * 60 * 1000L
+        coVerify { workScheduler.scheduleNextWindowAlarm(LocalDateTime.of(2026, 10, 13, 12, 45), any()) }
+        coVerify { activateSessionUseCase(expectedRemaining) }
+        assertEquals(ScheduleArmOutcome.LiveWindow(expectedRemaining), viewModel.armOutcome.value)
+    }
+
+    @Test
+    fun `startArming publishes Failed and error when scheduleNextWindowAlarm throws`() = runTest(testDispatcher) {
+        coEvery { workScheduler.scheduleNextWindowAlarm(any(), any()) } throws IllegalStateException("alarm limit")
+
+        viewModel.startArming()
+        advanceUntilIdle()
+
+        assertFalse(viewModel.isArming.value)
+        assertEquals(ScheduleArmOutcome.Failed, viewModel.armOutcome.value)
+        assertTrue(viewModel.error.value?.contains("alarm") == true)
+    }
+
+    @Test
+    fun `setScheduleEnabled true arms checks and alarm while false cancels checks`() = runTest(testDispatcher) {
+        viewModel.setScheduleEnabled(true, now)
+        advanceUntilIdle()
+
+        coVerify { workScheduler.scheduleScheduleChecks() }
+        coVerify { workScheduler.scheduleNextWindowAlarm(now, any()) }
+
+        viewModel.setScheduleEnabled(false, now)
+        advanceUntilIdle()
+
+        coVerify { workScheduler.cancelScheduleChecks() }
+    }
+
+    @Test
+    fun `saveWindow refreshes alarm when schedule is enabled`() = runTest(testDispatcher) {
+        coEvery { repository.isScheduleEnabledSync() } returns true
+
+        assertTrue(viewModel.saveWindow(null, 1, 600, 720, now))
+        advanceUntilIdle()
+
+        coVerify { workScheduler.scheduleNextWindowAlarm(now, any()) }
     }
 }

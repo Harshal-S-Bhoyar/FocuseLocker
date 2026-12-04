@@ -59,4 +59,18 @@ class ScheduleAlarmSchedulerTest {
 
         assertNull(shadowOf(alarmManager).peekNextScheduledAlarm())
     }
+
+    @Test
+    fun `SecurityException on AlarmManager does not escape scheduleNext`() {
+        val throwingAlarmManager = io.mockk.mockk<AlarmManager>(relaxed = true)
+        io.mockk.every { throwingAlarmManager.setExactAndAllowWhileIdle(any(), any(), any()) } throws SecurityException("denied")
+        io.mockk.every { throwingAlarmManager.setAndAllowWhileIdle(any(), any(), any()) } throws SecurityException("denied")
+        val mockCtx = io.mockk.mockk<Context>(relaxed = true)
+        io.mockk.every { mockCtx.getSystemService(AlarmManager::class.java) } returns throwingAlarmManager
+        io.mockk.every { mockCtx.packageName } returns context.packageName
+
+        org.junit.Assert.assertFalse(
+            ScheduleAlarmScheduler(mockCtx, engine).scheduleNext(listOf(mondayWindow), mondayNoon)
+        )
+    }
 }

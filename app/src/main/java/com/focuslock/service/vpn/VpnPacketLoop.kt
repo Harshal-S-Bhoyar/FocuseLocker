@@ -1,11 +1,12 @@
 package com.focuslock.service.vpn
 
-import android.net.VpnService
 import android.os.ParcelFileDescriptor
-import timber.log.Timber
+import com.focuslock.domain.util.SimpleLruCache
+import com.focuslock.domain.vpn.DnsPolicyEvaluator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -14,240 +15,289 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
+import kotlin.coroutines.coroutineContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.Buffer
+import timber.log.Timber
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 
 class VpnPacketLoop(
-    private val vpnService: VpnService,
     private val vpnInterface: ParcelFileDescriptor,
     private val dnsConfig: DnsConfig,
     private val okHttpClient: OkHttpClient,
     private val isDomainBlocked: (String) -> Boolean,
     private val injectedInputStream: java.io.InputStream? = null,
-    private val injectedOutputStream: java.io.OutputStream? = null
+    private val injectedOutputStream: OutputStream? = null,
+    private val isSafeSearchActive: () -> Boolean = { false },
+    private val onDomainForwarded: ((String, Int) -> Unit)? = null,
+    private val isDomainBlockedWithQtype: ((String, Int?) -> Boolean)? = null
 ) {
     private val TAG = "SVC_VPN_PACKET"
     private val loopScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    // ponytail: bump pool to 32 and semaphore to 64 to prevent mobile DNS queue starvation
+    // ponytail: 32-buffer pool (~1MB ceiling) & 64-permit semaphore handle mobile DNS bursts
     private val bufferPool = java.util.concurrent.ArrayBlockingQueue<ByteArray>(32)
     private val dohSemaphore = Semaphore(64)
+    private val outputLock = Any()
 
-    // ponytail: DNS payload cache, bounded by entry count and keyed by domain + qtype + a
-    // fingerprint of the query's post-header bytes. Stores response payload bytes only; the TUN
-    // response is rebuilt per hit so TXID and ports stay current.
+    private val dohClient: OkHttpClient = runCatching {
+        if (okHttpClient.followSslRedirects) {
+            okHttpClient.newBuilder().followSslRedirects(false).build()
+        } else {
+            okHttpClient
+        }
+    }.getOrElse { okHttpClient }
+
     private data class CachedDns(val payload: ByteArray, val expiresAt: Long)
+    private data class DnsQuestion(val name: String, val qtype: Int, val qclass: Int, val endPos: Int)
 
-    private val dnsCache = com.focuslock.domain.util.SimpleLruCache<String, CachedDns>(MAX_CACHE_ENTRIES)
+    private val dnsCache = SimpleLruCache<String, CachedDns>(MAX_CACHE_ENTRIES)
 
     companion object {
-        const val MAX_CACHE_TTL_SECONDS = 300L
-
-        // Bounds memory independently of elapsed time: without a cap, a page resolving many unique
-        // names (trackers, ad hosts) grows the cache without limit inside one live session. Expired
-        // entries are dropped lazily when they are read, so no sweeper is needed to hold the bound.
+        const val MAX_CACHE_TTL_SECONDS = 60L
         const val MAX_CACHE_ENTRIES = 2048
-
-        // DNS header length; the header is excluded from the query fingerprint because it holds the
-        // per-query transaction ID.
         const val DNS_HEADER_LENGTH = 12
-
-        // Size of the buffers the pool recycles; releaseBuffer refuses anything else.
         const val POOL_BUFFER_SIZE = 32767
+        private const val MAX_DOH_RESPONSE_BYTES = 16384L
+        private const val QTYPE_A = 1
+        private const val QTYPE_AAAA = 28
+        private const val QTYPE_SVCB = 64
+        private const val QTYPE_HTTPS = 65
+        private const val RCODE_NOERROR = 0
+        private const val RCODE_SERVFAIL = 2
+        private const val RCODE_NXDOMAIN = 3
     }
 
-    private fun getBuffer(): ByteArray {
-        return bufferPool.poll() ?: ByteArray(POOL_BUFFER_SIZE)
-    }
+    private fun getBuffer(): ByteArray = bufferPool.poll() ?: ByteArray(POOL_BUFFER_SIZE)
 
     private fun releaseBuffer(buffer: ByteArray) {
-        // Only recycle pool-sized buffers: buildTunDnsResponse allocates a larger array when a
-        // response exceeds the pool size, and returning that would defeat the pool by handing out
-        // blocks bigger than every caller expects.
-        if (buffer.size == POOL_BUFFER_SIZE) {
-            bufferPool.offer(buffer)
-        }
+        if (buffer.size == POOL_BUFFER_SIZE) bufferPool.offer(buffer)
     }
 
     suspend fun runLoop() = withContext(Dispatchers.IO) {
         val inputStream = injectedInputStream ?: FileInputStream(vpnInterface.fileDescriptor)
         val outputStream = injectedOutputStream ?: FileOutputStream(vpnInterface.fileDescriptor)
-
-        // ponytail: reuse single backing array; ByteBuffer is a lightweight view, not an allocation per iteration
-        val packetArray = ByteArray(32767)
+        val packetArray = ByteArray(POOL_BUFFER_SIZE)
         val packet = ByteBuffer.wrap(packetArray)
-        val nxBuffer = ByteArray(32767)
+        val nxBuffer = ByteArray(POOL_BUFFER_SIZE)
 
         try {
             while (isActive) {
                 yield()
                 val length = inputStream.read(packetArray)
-                try {
-                    when {
-                        length > 0 -> {
-                            packet.limit(length)
-                            packet.position(0)
-
-                            val version = packet.get(0).toInt() ushr 4
-                            var isUdp = false
-                            var udpOffset = 0
-                            var ipHeaderLength = 0
-                            var isIpv6 = false
-
-                            if (version == 4) {
-                                ipHeaderLength = (packet.get(0).toInt() and 0x0F) * 4
-                                if (length >= ipHeaderLength + 8 && length >= 10) {
-                                    val protocol = packet.get(9).toInt() and 0xFF
-                                    if (protocol == 17) {
-                                        isUdp = true
-                                        udpOffset = ipHeaderLength
-                                    }
-                                }
-                            } else if (version == 6) {
-                                ipHeaderLength = 40
-                                isIpv6 = true
-                                if (length >= ipHeaderLength + 8 && length >= 48) {
-                                    val nextHeader = packet.get(6).toInt() and 0xFF
-                                    if (nextHeader == 17) {
-                                        isUdp = true
-                                        udpOffset = ipHeaderLength
-                                    }
-                                }
-                            }
-
-                            if (!isUdp) {
-
-                                continue
-                            }
-
-                            val destPort = ((packet.get(udpOffset + 2).toInt() and 0xFF) shl 8) or (packet.get(udpOffset + 3).toInt() and 0xFF)
-                            if (destPort != 53) {
-                                Timber.tag(TAG).v("PACKET IGNORED: Non-DNS UDP packet (port %d)", destPort)
-                                continue
-                            }
-
-                            val domain = DnsPacketParser.extractDomainName(packet, length)
-                            if (domain != null) {
-                                if (isDomainBlocked(domain)) {
-                                    Timber.tag(TAG).v("DNS BLOCKED (local): $domain")
-                                    val responseLength = buildNxDomainResponse(packet, length, nxBuffer)
-                                    synchronized(outputLock) {
-                                        outputStream.write(nxBuffer, 0, responseLength)
-                                    }
-                                } else {
-                                    val dnsOffset = udpOffset + 8
-                                    val dnsPayloadLength = length - dnsOffset
-
-                                    val qtype = DnsTtlParser.queryType(packetArray, dnsOffset, dnsPayloadLength)
-                                    if (qtype != null && serveCachedResponse(
-                                            domain, qtype, packetArray, length, dnsOffset,
-                                            ipHeaderLength, udpOffset, isIpv6, outputStream
-                                        )
-                                    ) {
-                                        Timber.tag(TAG).v("DNS CACHE HIT: $domain")
-                                    } else {
-                                        dohSemaphore.acquire()
-                                        val packetBytes = getBuffer()
-                                        var launched = false
-                                        try {
-                                            packet.position(0)
-                                            packet.get(packetBytes, 0, length)
-
-                                            loopScope.launch {
-                                                try {
-                                                    forwardDnsViaDoH(
-                                                        packetBytes = packetBytes,
-                                                        outputStream = outputStream,
-                                                        domain = domain,
-                                                        dnsPayloadLength = dnsPayloadLength,
-                                                        isIpv6 = isIpv6,
-                                                        ipHeaderLength = ipHeaderLength,
-                                                        udpOffset = udpOffset,
-                                                        dnsOffset = dnsOffset
-                                                    )
-                                                } finally {
-                                                    releaseBuffer(packetBytes)
-                                                    dohSemaphore.release()
-                                                }
-                                            }
-                                            launched = true
-                                        } finally {
-                                            if (!launched) {
-                                                releaseBuffer(packetBytes)
-                                                dohSemaphore.release()
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                Timber.tag(TAG).w("DNS PARSE FAILED: Could not extract domain from packet")
-                            }
-                        }
-                        length == 0 -> {
-                            delay(100L)
-                        }
-                        else -> {
-                            Timber.tag(TAG).w("TUN read returned EOF — interface may be closing. Backing off.")
-                            delay(500L)
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Timber.tag(TAG).w(e, "Error parsing individual DNS packet — skipping")
+                if (length == 0) {
+                    delay(100L)
+                    continue
                 }
+                if (length < 0) {
+                    Timber.tag(TAG).w("TUN read returned EOF — exiting packet loop")
+                    break
+                }
+                packet.limit(length)
+                packet.position(0)
+                val frame = DnsWireCodec.parseDnsUdpFrame(packet, length) ?: continue
+                handleIncomingPacket(packet, packetArray, length, frame, nxBuffer, outputStream)
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: IOException) {
+            Timber.tag(TAG).w(e, "TUN stream closed — exiting packet loop")
         } catch (e: Exception) {
             Timber.tag(TAG).e(e, "Packet loop error")
         } finally {
-            inputStream.close()
-            outputStream.close()
+            runCatching { inputStream.close() }
+            runCatching { outputStream.close() }
             loopScope.cancel()
         }
     }
 
-    private fun cacheKey(domain: String, qtype: Int, packetBytes: ByteArray, dnsOffset: Int, dnsPayloadLength: Int) =
-        "${domain.lowercase()}|$qtype|${queryFingerprint(packetBytes, dnsOffset, dnsPayloadLength)}"
-
-    /**
-     * Fingerprint of the query's bytes after the DNS header: the question section plus any
-     * additional records. Keying on it means a stored answer is only replayed to a query that
-     * matches it, including question casing and EDNS options, without modelling either.
-     * The CD (checking disabled) flag lives in the header but changes the answer, so it is
-     * folded in: cached responses are never replayed across differing validation requests.
-     */
-    private fun queryFingerprint(packetBytes: ByteArray, dnsOffset: Int, dnsPayloadLength: Int): Int {
-        val start = dnsOffset + DNS_HEADER_LENGTH
-        val end = dnsOffset + dnsPayloadLength
-        if (start >= end || end > packetBytes.size) return 0
-        var hash = packetBytes[dnsOffset + 3].toInt() and 0x10
-        for (i in start until end) {
-            hash = 31 * hash + packetBytes[i]
+    private fun handleIncomingPacket(
+        packet: ByteBuffer,
+        packetArray: ByteArray,
+        length: Int,
+        frame: DnsUdpFrame,
+        nxBuffer: ByteArray,
+        outputStream: OutputStream
+    ) {
+        val domain = try {
+            DnsPacketParser.extractDomainName(packet, length)
+        } catch (e: Exception) {
+            Timber.tag(TAG).w(e, "Error parsing DNS domain")
+            return
         }
+        if (domain == null) {
+            Timber.tag(TAG).w("DNS PARSE FAILED: Could not extract domain from packet")
+            return
+        }
+
+        val qtype = DnsTtlParser.queryType(packetArray, frame.dnsOffset, frame.dnsPayloadLength)
+        if (isBlocked(domain, qtype)) {
+            Timber.tag(TAG).v("DNS BLOCKED (local): $domain")
+            writeNxDomainPacket(packetArray, length, frame, nxBuffer, outputStream)
+            return
+        }
+
+        val safeSearchActive = isSafeSearchActive()
+        val safeSearchTarget = if (safeSearchActive) DnsPolicyEvaluator.safeSearchTarget(domain) else null
+        if (safeSearchTarget != null && (qtype == QTYPE_SVCB || qtype == QTYPE_HTTPS)) {
+            writeEmptyReplyOrWarn(packetArray, frame, RCODE_NOERROR, domain, outputStream)
+            return
+        }
+
+        if (qtype != null && serveCachedResponse(domain, qtype, safeSearchActive, packetArray, frame, outputStream)) {
+            Timber.tag(TAG).v("DNS CACHE HIT: $domain")
+            onDomainForwarded?.invoke(domain, qtype)
+            return
+        }
+
+        if (!dohSemaphore.tryAcquire()) {
+            Timber.tag(TAG).w("DoH semaphore saturated — returning SERVFAIL for $domain")
+            writeEmptyReplyOrWarn(packetArray, frame, RCODE_SERVFAIL, domain, outputStream)
+            return
+        }
+
+        dispatchDoHTask(packetArray, length, frame, domain, qtype, safeSearchActive, safeSearchTarget, outputStream)
+    }
+
+    private fun dispatchDoHTask(
+        packetArray: ByteArray,
+        length: Int,
+        frame: DnsUdpFrame,
+        domain: String,
+        qtype: Int?,
+        safeSearchActive: Boolean,
+        safeSearchTarget: String?,
+        outputStream: OutputStream
+    ) {
+        val packetBytes = getBuffer()
+        val released = AtomicBoolean(false)
+        fun releaseResources() {
+            if (released.compareAndSet(false, true)) {
+                releaseBuffer(packetBytes)
+                dohSemaphore.release()
+            }
+        }
+        try {
+            System.arraycopy(packetArray, 0, packetBytes, 0, length)
+            val job = loopScope.launch {
+                try {
+                    if (safeSearchTarget != null && (qtype == QTYPE_A || qtype == QTYPE_AAAA)) {
+                        handleSafeSearchQuery(packetBytes, outputStream, domain, safeSearchTarget, qtype, frame)
+                    } else {
+                        forwardDnsViaDoH(packetBytes, outputStream, domain, qtype, safeSearchActive, frame)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.tag(TAG).e(e, "DNS task failed for $domain")
+                } finally {
+                    releaseResources()
+                }
+            }
+            job.invokeOnCompletion { releaseResources() }
+        } catch (e: Exception) {
+            releaseResources()
+            throw e
+        }
+    }
+
+    private fun isBlocked(domain: String, qtype: Int?): Boolean =
+        isDomainBlockedWithQtype?.invoke(domain, qtype) ?: isDomainBlocked(domain)
+
+    private fun writeNxDomainPacket(
+        source: ByteArray,
+        length: Int,
+        frame: DnsUdpFrame,
+        target: ByteArray,
+        outputStream: OutputStream
+    ) {
+        System.arraycopy(source, 0, target, 0, length)
+        target[frame.dnsOffset + 2] = (target[frame.dnsOffset + 2].toInt() or 0x80).toByte()
+        target[frame.dnsOffset + 3] = ((target[frame.dnsOffset + 3].toInt() and 0xF0) or RCODE_NXDOMAIN).toByte()
+        DnsWireCodec.finalizeTunPacket(target, length, frame.ipHeaderLength, frame.udpOffset, frame.isIpv6)
+        writeTunBytes(outputStream, target, length)
+    }
+
+    private fun writeEmptyReplyOrWarn(
+        packetBytes: ByteArray,
+        frame: DnsUdpFrame,
+        rcode: Int,
+        domain: String,
+        outputStream: OutputStream
+    ) {
+        val reply = DnsWireCodec.buildEmptyDnsReply(packetBytes, frame.dnsOffset, frame.dnsPayloadLength, rcode)
+        if (reply == null) {
+            Timber.tag(TAG).w("Failed to build empty DNS reply (rcode=$rcode) for $domain")
+            return
+        }
+        writeTunResponse(packetBytes, frame, reply, outputStream)
+    }
+
+    private fun writeTunBytes(outputStream: OutputStream, data: ByteArray, length: Int) {
+        synchronized(outputLock) {
+            outputStream.write(data, 0, length)
+        }
+    }
+
+    private fun writeTunResponse(
+        packetBytes: ByteArray,
+        frame: DnsUdpFrame,
+        responseData: ByteArray,
+        outputStream: OutputStream
+    ) {
+        val responseLength = frame.dnsOffset + responseData.size
+        require(responseLength <= 65535) { "Response length $responseLength exceeds UDP/IP maximum" }
+        val responseArray = if (responseLength > POOL_BUFFER_SIZE) ByteArray(responseLength) else getBuffer()
+        try {
+            System.arraycopy(packetBytes, 0, responseArray, 0, frame.dnsOffset)
+            System.arraycopy(responseData, 0, responseArray, frame.dnsOffset, responseData.size)
+            // Restore original query transaction ID so client sockets match the DoH/cached reply
+            responseArray[frame.dnsOffset] = packetBytes[frame.dnsOffset]
+            responseArray[frame.dnsOffset + 1] = packetBytes[frame.dnsOffset + 1]
+            DnsWireCodec.finalizeTunPacket(responseArray, responseLength, frame.ipHeaderLength, frame.udpOffset, frame.isIpv6)
+            writeTunBytes(outputStream, responseArray, responseLength)
+        } finally {
+            releaseBuffer(responseArray)
+        }
+    }
+
+    private fun cacheKey(
+        domain: String,
+        qtype: Int,
+        packetBytes: ByteArray,
+        frame: DnsUdpFrame,
+        safeSearchActive: Boolean
+    ) = "${domain.lowercase()}|$qtype|${queryFingerprint(packetBytes, frame)}|safeSearch=$safeSearchActive"
+
+    private fun queryFingerprint(packetBytes: ByteArray, frame: DnsUdpFrame): Int {
+        val start = frame.dnsOffset + DNS_HEADER_LENGTH
+        val end = frame.dnsOffset + frame.dnsPayloadLength
+        if (start >= end || end > packetBytes.size) return 0
+        var hash = packetBytes[frame.dnsOffset + 3].toInt() and 0x10
+        for (i in start until end) hash = 31 * hash + packetBytes[i]
         return hash
     }
 
     private fun cacheDnsPayload(
         domain: String,
         packetBytes: ByteArray,
-        dnsOffset: Int,
-        dnsPayloadLength: Int,
-        responseData: ByteArray
+        frame: DnsUdpFrame,
+        responseData: ByteArray,
+        safeSearchActive: Boolean
     ) {
-        val qtype = DnsTtlParser.queryType(packetBytes, dnsOffset, dnsPayloadLength) ?: return
+        val qtype = DnsTtlParser.queryType(packetBytes, frame.dnsOffset, frame.dnsPayloadLength) ?: return
         val ttl = DnsTtlParser.minAnswerTtl(responseData, 0, responseData.size) ?: return
-        // Zero-TTL answers are single-use: never cache them. Short TTLs keep their
-        // actual duration so refresh happens on time; the ceiling still bounds memory.
         if (ttl <= 0) return
         val clamped = ttl.coerceAtMost(MAX_CACHE_TTL_SECONDS)
         dnsCache.put(
-            cacheKey(domain, qtype, packetBytes, dnsOffset, dnsPayloadLength),
+            cacheKey(domain, qtype, packetBytes, frame, safeSearchActive),
             CachedDns(responseData.copyOf(), System.currentTimeMillis() + clamped * 1000L)
         )
     }
@@ -255,308 +305,326 @@ class VpnPacketLoop(
     private fun serveCachedResponse(
         domain: String,
         qtype: Int,
+        safeSearchActive: Boolean,
         packetArray: ByteArray,
-        length: Int,
-        dnsOffset: Int,
-        ipHeaderLength: Int,
-        udpOffset: Int,
-        isIpv6: Boolean,
-        outputStream: java.io.OutputStream
+        frame: DnsUdpFrame,
+        outputStream: OutputStream
     ): Boolean {
-        val key = cacheKey(domain, qtype, packetArray, dnsOffset, length - dnsOffset)
+        val key = cacheKey(domain, qtype, packetArray, frame, safeSearchActive)
         val entry = dnsCache.get(key) ?: return false
-        if (System.currentTimeMillis() >= entry.expiresAt) {
+        val remainingMs = entry.expiresAt - System.currentTimeMillis()
+        if (remainingMs <= 0L) {
             dnsCache.remove(key)
             return false
         }
-        // Answers go out with their remaining lifetime, not the stale original: rebuild
-        // each answer record's TTL from the elapsed time since caching. The UDP checksum
-        // below runs after this payload is prepared, so it covers the adjusted bytes.
-        val remainingSecs = ((entry.expiresAt - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+        val remainingSecs = (remainingMs / 1000L).coerceAtLeast(0L)
         val agedPayload = DnsTtlParser.withCappedAnswerTtls(entry.payload, 0, entry.payload.size, remainingSecs)
             ?: entry.payload
-        val (responseArray, responseLen) = buildTunDnsResponse(
-            packetBytes = packetArray,
-            dnsOffset = dnsOffset,
-            ipHeaderLength = ipHeaderLength,
-            udpOffset = udpOffset,
-            responseData = agedPayload,
-            isIpv6 = isIpv6
-        )
-        // Cached payload carries the old query TXID — patch to the current one.
-        responseArray[dnsOffset] = packetArray[dnsOffset]
-        responseArray[dnsOffset + 1] = packetArray[dnsOffset + 1]
-        val udpChecksum = computeUdpChecksum(responseArray, ipHeaderLength, udpOffset, isIpv6)
-        responseArray[udpOffset + 6] = (udpChecksum shr 8).toByte()
-        responseArray[udpOffset + 7] = udpChecksum.toByte()
-        try {
-            synchronized(outputLock) {
-                outputStream.write(responseArray, 0, responseLen)
-            }
-        } finally {
-            releaseBuffer(responseArray)
-        }
+        writeTunResponse(packetArray, frame, agedPayload, outputStream)
         return true
+    }
+
+    private suspend fun handleSafeSearchQuery(
+        packetBytes: ByteArray,
+        outputStream: OutputStream,
+        domain: String,
+        vipTarget: String,
+        qtype: Int,
+        frame: DnsUdpFrame
+    ) = withContext(Dispatchers.IO) {
+        val terminalRrs = mutableListOf<Pair<Long, ByteArray>>()
+        var currentHost = vipTarget
+        var failed = false
+        var pendingCname = false
+        var minCnameTtl: Long? = null
+
+        for (hop in 0..2) {
+            val vipResponse = executeDoH(DnsWireCodec.buildSimpleDnsQuery(currentHost, qtype))
+            if (vipResponse == null) {
+                failed = true
+                break
+            }
+            val parsed = DnsWireCodec.extractTerminalAndCname(vipResponse, qtype)
+            if (parsed.rcode != RCODE_NOERROR) {
+                failed = true
+                break
+            }
+            if (parsed.minCnameTtl != null) {
+                minCnameTtl = minCnameTtl?.let { minOf(it, parsed.minCnameTtl) } ?: parsed.minCnameTtl
+            }
+            if (parsed.terminalRrs.isNotEmpty()) {
+                terminalRrs.addAll(parsed.terminalRrs)
+                pendingCname = false
+                break
+            }
+            val nextCname = parsed.cnameTarget
+            if (nextCname.isNullOrBlank() || nextCname.equals(currentHost, ignoreCase = true)) {
+                pendingCname = false
+                break
+            }
+            currentHost = nextCname
+            pendingCname = true
+        }
+        if (pendingCname) failed = true
+
+        if (isBlocked(domain, qtype)) {
+            writeMidFlightNxDomain(packetBytes, frame, outputStream)
+            return@withContext
+        }
+
+        val maxTtlCap = minCnameTtl?.let { minOf(it, MAX_CACHE_TTL_SECONDS) } ?: MAX_CACHE_TTL_SECONDS
+        val builtResponse = when {
+            failed -> DnsWireCodec.buildEmptyDnsReply(packetBytes, frame.dnsOffset, frame.dnsPayloadLength, RCODE_SERVFAIL)
+            terminalRrs.isEmpty() -> DnsWireCodec.buildEmptyDnsReply(packetBytes, frame.dnsOffset, frame.dnsPayloadLength, RCODE_NOERROR)
+            else -> DnsWireCodec.buildSafeSearchAnswer(packetBytes, frame.dnsOffset, frame.dnsPayloadLength, qtype, terminalRrs, maxTtlCap)
+        }
+        if (builtResponse == null) {
+            Timber.tag(TAG).w("SafeSearch dropped reply: could not serialize DNS response for $domain")
+            return@withContext
+        }
+        if (!failed && terminalRrs.isNotEmpty()) {
+            cacheDnsPayload(domain, packetBytes, frame, builtResponse, safeSearchActive = true)
+        }
+        writeTunResponse(packetBytes, frame, builtResponse, outputStream)
+    }
+
+    private fun writeMidFlightNxDomain(packetBytes: ByteArray, frame: DnsUdpFrame, outputStream: OutputStream) {
+        val pendingLength = frame.dnsOffset + frame.dnsPayloadLength
+        val nxBuffer = getBuffer()
+        try {
+            writeNxDomainPacket(packetBytes, pendingLength, frame, nxBuffer, outputStream)
+        } finally {
+            releaseBuffer(nxBuffer)
+        }
     }
 
     private suspend fun forwardDnsViaDoH(
         packetBytes: ByteArray,
-        outputStream: java.io.OutputStream,
+        outputStream: OutputStream,
         domain: String,
-        dnsPayloadLength: Int,
-        isIpv6: Boolean,
-        ipHeaderLength: Int,
-        udpOffset: Int,
-        dnsOffset: Int
+        qtype: Int?,
+        safeSearchActive: Boolean,
+        frame: DnsUdpFrame
     ) = withContext(Dispatchers.IO) {
         try {
-            val endpoint = dnsConfig.dohEndpoint
-            Timber.tag(TAG).v("DoH fwd: ep=$endpoint payload=${dnsPayloadLength}B")
-            val mediaType = "application/dns-message".toMediaType()
-            val requestBody = packetBytes.toRequestBody(mediaType, dnsOffset, dnsPayloadLength)
-            val request = Request.Builder()
-                .url(endpoint)
-                .post(requestBody)
-                .addHeader("Accept", "application/dns-message")
-                .build()
-
-            var lastException: Exception? = null
-            for (attempt in 0..1) {
-                try {
-                    okHttpClient.newCall(request).execute().use { response ->
-                        if (!response.isSuccessful) {
-                            Timber.tag(TAG).e("DoH FAIL: code=${response.code} ep=$endpoint")
-                            return@withContext
-                        }
-
-                        val responseData = response.body?.bytes()
-                        if (responseData == null) {
-                            Timber.tag(TAG).e("DoH NULL body: ep=$endpoint")
-                            return@withContext
-                        }
-
-                        Timber.tag(TAG).v("DoH OK: resp=${responseData.size}B")
-
-                        cacheDnsPayload(domain, packetBytes, dnsOffset, dnsPayloadLength, responseData)
-
-                        val (responseArray, responseLen) = buildTunDnsResponse(
-                            packetBytes = packetBytes,
-                            dnsOffset = dnsOffset,
-                            ipHeaderLength = ipHeaderLength,
-                            udpOffset = udpOffset,
-                            responseData = responseData,
-                            isIpv6 = isIpv6
-                        )
-
-                        try {
-                            synchronized(outputLock) {
-                                outputStream.write(responseArray, 0, responseLen)
-                            }
-                        } finally {
-                            releaseBuffer(responseArray)
-                        }
-                        return@withContext
-                    }
-
-                } catch (e: java.net.ConnectException) {
-                    lastException = e
-                    if (attempt == 0) delay(200L)
-                } catch (e: java.net.SocketException) {
-                    lastException = e
-                    if (attempt == 0) delay(200L)
+            Timber.tag(TAG).v("DoH fwd: ep=${dnsConfig.dohEndpoint} payload=${frame.dnsPayloadLength}B")
+            val responseData = executeDoH(packetBytes, frame.dnsOffset, frame.dnsPayloadLength)
+            if (responseData == null) {
+                writeEmptyReplyOrWarn(packetBytes, frame, RCODE_SERVFAIL, domain, outputStream)
+                return@withContext
+            }
+            Timber.tag(TAG).v("DoH OK: resp=${responseData.size}B")
+            if (isBlocked(domain, qtype)) {
+                Timber.tag(TAG).v("DoH fwd blocked mid-flight: $domain")
+                writeMidFlightNxDomain(packetBytes, frame, outputStream)
+                return@withContext
+            }
+            val nowSafeSearch = isSafeSearchActive()
+            if (!safeSearchActive && nowSafeSearch) {
+                val safeSearchTarget = DnsPolicyEvaluator.safeSearchTarget(domain)
+                if (safeSearchTarget != null && (qtype == QTYPE_A || qtype == QTYPE_AAAA)) {
+                    handleSafeSearchQuery(packetBytes, outputStream, domain, safeSearchTarget, qtype, frame)
+                    return@withContext
+                }
+                if (safeSearchTarget != null && (qtype == QTYPE_SVCB || qtype == QTYPE_HTTPS)) {
+                    writeEmptyReplyOrWarn(packetBytes, frame, RCODE_NOERROR, domain, outputStream)
+                    return@withContext
                 }
             }
-            Timber.tag(TAG).w("DoH UNREACHABLE after retry: ${lastException?.message}")
+
+            cacheDnsPayload(domain, packetBytes, frame, responseData, nowSafeSearch)
+            val wireResponse = DnsTtlParser.withCappedAnswerTtls(
+                responseData, 0, responseData.size, MAX_CACHE_TTL_SECONDS
+            ) ?: responseData
+
+            writeTunResponse(packetBytes, frame, wireResponse, outputStream)
+            if (qtype != null) onDomainForwarded?.invoke(domain, qtype)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Timber.tag(TAG).e(e, "DoH EXC: ep=${dnsConfig.dohEndpoint} ${e.javaClass.simpleName}:${e.message}")
         }
     }
 
-    private val outputLock = Any()
-
-    // ponytail: returns (responseArray, responseLength) using pooled buffer
-    // ceiling: pool holds 32 buffers; if exhausted, falls back to a fresh alloc (same as before)
-    private fun buildTunDnsResponse(
-        packetBytes: ByteArray,
-        dnsOffset: Int,
-        ipHeaderLength: Int,
-        udpOffset: Int,
-        responseData: ByteArray,
-        isIpv6: Boolean
-    ): Pair<ByteArray, Int> {
-        val responseLength = dnsOffset + responseData.size
-        if (responseLength > 65535) {
-            throw IllegalArgumentException("Response length $responseLength exceeds UDP/IP maximum")
+    private suspend fun executeDoH(
+        queryBytes: ByteArray,
+        queryOffset: Int = 0,
+        queryLength: Int = queryBytes.size
+    ): ByteArray? {
+        val primary = dnsConfig.dohEndpoint
+        val fallback = dnsConfig.fallbackDohEndpoint
+        val endpoints = buildList {
+            add(primary)
+            if (fallback.startsWith("https://") && fallback != primary) add(fallback)
         }
-        val responseArray = if (responseLength > 32767) ByteArray(responseLength) else getBuffer()
+        val requestBody = queryBytes.toRequestBody("application/dns-message".toMediaType(), queryOffset, queryLength)
 
-        System.arraycopy(packetBytes, 0, responseArray, 0, dnsOffset)
-        System.arraycopy(responseData, 0, responseArray, dnsOffset, responseData.size)
-
-        if (isIpv6) {
-            val payloadLength = responseLength - 40
-            responseArray[4] = (payloadLength shr 8).toByte()
-            responseArray[5] = payloadLength.toByte()
-        } else {
-            responseArray[2] = (responseLength shr 8).toByte()
-            responseArray[3] = responseLength.toByte()
+        for (endpoint in endpoints) {
+            val request = Request.Builder()
+                .url(endpoint)
+                .post(requestBody)
+                .addHeader("Accept", "application/dns-message")
+                .build()
+            val result = tryEndpointWithRetry(endpoint, request, queryBytes, queryOffset, queryLength)
+            if (result != null) return result
         }
-
-        val udpLength = responseLength - ipHeaderLength
-        responseArray[udpOffset + 4] = (udpLength shr 8).toByte()
-        responseArray[udpOffset + 5] = udpLength.toByte()
-
-        swapIpAddresses(responseArray, isIpv6)
-        swapUdpPorts(responseArray, udpOffset)
-
-        if (!isIpv6) {
-            responseArray[10] = 0
-            responseArray[11] = 0
-            val ipChecksum = calculateChecksum(responseArray, 0, ipHeaderLength, 0)
-            val ipChecksumInv = ipChecksum.inv() and 0xFFFF
-            responseArray[10] = (ipChecksumInv shr 8).toByte()
-            responseArray[11] = ipChecksumInv.toByte()
-        }
-
-        val udpChecksum = computeUdpChecksum(responseArray, ipHeaderLength, udpOffset, isIpv6)
-        responseArray[udpOffset + 6] = (udpChecksum shr 8).toByte()
-        responseArray[udpOffset + 7] = udpChecksum.toByte()
-
-        return Pair(responseArray, responseLength)
+        return null
     }
 
-    /**
-     * Builds an NXDOMAIN (domain does not exist) response based on the incoming query packet.
-     * This effectively blocks the domain resolution.
-     */
-    private fun buildNxDomainResponse(packetBuffer: ByteBuffer, length: Int, response: ByteArray): Int {
-        packetBuffer.position(0)
-        packetBuffer.get(response, 0, length)
-
-        val ipVersionAndIhl = response[0].toInt()
-        val version = (ipVersionAndIhl and 0xFF) ushr 4
-        var isIpv6 = false
-        var ipHeaderLength = 0
-
-        if (version == 4) {
-            ipHeaderLength = (ipVersionAndIhl and 0x0F) * 4
-        } else if (version == 6) {
-            ipHeaderLength = 40
-            isIpv6 = true
-        } else {
-            return length // Unknown IP version
-        }
-
-        if (isIpv6) {
-            for (i in 0..15) {
-                val temp = response[8 + i]
-                response[8 + i] = response[24 + i]
-                response[24 + i] = temp
+    private suspend fun tryEndpointWithRetry(
+        endpoint: String,
+        request: Request,
+        queryBytes: ByteArray,
+        queryOffset: Int,
+        queryLength: Int
+    ): ByteArray? {
+        var lastException: Exception? = null
+        for (attempt in 0..1) {
+            var retryable = true
+            try {
+                val call = dohClient.newCall(request)
+                val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) call.cancel()
+                }
+                try {
+                    call.execute().use { response ->
+                    if (request.url.isHttps && !response.request.url.isHttps) {
+                        Timber.tag(TAG).w("DoH rejected HTTPS-to-HTTP redirect from $endpoint")
+                        return null
+                    }
+                    val code = response.code
+                    if (!response.isSuccessful) {
+                        Timber.tag(TAG).e("DoH FAIL: code=$code ep=$endpoint")
+                        if (code in 500..599 && attempt == 0) {
+                            return@use
+                        }
+                        return null
+                    }
+                    val data = readBoundedDoHBody(endpoint, response) ?: return null
+                    if (!isValidDoHReply(queryBytes, queryOffset, queryLength, data)) {
+                        Timber.tag(TAG).w("DoH invalid DNS reply (${data.size}B) from $endpoint")
+                        return null
+                    }
+                    val rcode = data[3].toInt() and 0x0F
+                    if (rcode == RCODE_SERVFAIL) {
+                        Timber.tag(TAG).w("DoH SERVFAIL from $endpoint (attempt=$attempt)")
+                        if (attempt == 0) return@use
+                        return null
+                    }
+                    return data
+                    }
+                } finally {
+                    cancelHandle?.dispose()
+                }
+            } catch (e: java.net.ConnectException) {
+                lastException = e
+            } catch (e: java.net.SocketException) {
+                lastException = e
+            } catch (e: java.net.SocketTimeoutException) {
+                lastException = e
+                Timber.tag(TAG).w("DoH TIMEOUT: ep=$endpoint attempt=$attempt")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.tag(TAG).e(e, "DoH EXC: ep=$endpoint ${e.javaClass.simpleName}:${e.message}")
+                retryable = false
             }
-        } else {
-            for (i in 0..3) {
-                val temp = response[12 + i]
-                response[12 + i] = response[16 + i]
-                response[16 + i] = temp
-            }
-            response[10] = 0
-            response[11] = 0
+            if (!retryable) break
+            if (attempt == 0) delay(200L)
         }
-
-        val udpOffset = ipHeaderLength
-
-        for (i in 0..1) {
-            val temp = response[udpOffset + i]
-            response[udpOffset + i] = response[udpOffset + 2 + i]
-            response[udpOffset + 2 + i] = temp
+        if (lastException != null) {
+            Timber.tag(TAG).w("DoH endpoint failed ($endpoint): ${lastException.javaClass.simpleName}:${lastException.message}")
         }
-
-        val dnsOffset = udpOffset + 8
-
-        response[dnsOffset + 2] = (response[dnsOffset + 2].toInt() or 0x80).toByte()
-        response[dnsOffset + 3] = (response[dnsOffset + 3].toInt() and 0xF0 or 0x03).toByte()
-
-        if (!isIpv6) {
-            val ipChecksum = calculateChecksum(response, 0, ipHeaderLength, 0)
-            val invChecksum = ipChecksum.inv() and 0xFFFF
-            response[10] = (invChecksum shr 8).toByte()
-            response[11] = invChecksum.toByte()
-        }
-
-        val udpChecksum = computeUdpChecksum(response, ipHeaderLength, udpOffset, isIpv6)
-        response[udpOffset + 6] = (udpChecksum shr 8).toByte()
-        response[udpOffset + 7] = udpChecksum.toByte()
-
-        return length
+        return null
     }
 
-    private fun swapIpAddresses(responseArray: ByteArray, isIpv6: Boolean) {
-        if (isIpv6) {
-            for (i in 0..15) {
-                val temp = responseArray[8 + i]
-                responseArray[8 + i] = responseArray[24 + i]
-                responseArray[24 + i] = temp
-            }
-        } else {
-            for (i in 0..3) {
-                val temp = responseArray[12 + i]
-                responseArray[12 + i] = responseArray[16 + i]
-                responseArray[16 + i] = temp
+    private fun readBoundedDoHBody(endpoint: String, response: okhttp3.Response): ByteArray? {
+        val body = response.body ?: run {
+            Timber.tag(TAG).e("DoH NULL body: ep=$endpoint")
+            return null
+        }
+        if (body.contentLength() > MAX_DOH_RESPONSE_BYTES) {
+            Timber.tag(TAG).w("DoH declared body too large (${body.contentLength()}B) from $endpoint")
+            return null
+        }
+        val source = body.source()
+        val sink = Buffer()
+        var total = 0L
+        while (true) {
+            val read = source.read(sink, 4096L)
+            if (read == -1L) break
+            total += read
+            if (total > MAX_DOH_RESPONSE_BYTES) {
+                Timber.tag(TAG).w("DoH streamed body exceeded ${MAX_DOH_RESPONSE_BYTES}B from $endpoint")
+                return null
             }
         }
+        return sink.readByteArray()
     }
 
-    private fun swapUdpPorts(responseArray: ByteArray, udpOffset: Int) {
-        for (i in 0..1) {
-            val temp = responseArray[udpOffset + i]
-            responseArray[udpOffset + i] = responseArray[udpOffset + 2 + i]
-            responseArray[udpOffset + 2 + i] = temp
+    private fun isValidDoHReply(
+        queryBytes: ByteArray,
+        queryOffset: Int,
+        queryLength: Int,
+        reply: ByteArray
+    ): Boolean {
+        if (reply.size < DNS_HEADER_LENGTH || (reply[2].toInt() and 0x80) == 0) return false
+        val qdCount = u16(reply, 4)
+        if (qdCount != 1) return false
+
+        val queryQ = parseQuestion(queryBytes, queryOffset, queryOffset + queryLength) ?: return false
+        val replyQ = parseQuestion(reply, 0, reply.size) ?: return false
+        if (!replyQ.name.equals(queryQ.name, ignoreCase = true) ||
+            replyQ.qtype != queryQ.qtype ||
+            replyQ.qclass != queryQ.qclass
+        ) {
+            return false
         }
+
+        val rrCount = u16(reply, 6) + u16(reply, 8) + u16(reply, 10)
+        var pos = replyQ.endPos
+        repeat(rrCount) {
+            pos = DnsWireCodec.skipDnsName(reply, pos, reply.size) ?: return false
+            if (pos + 10 > reply.size) return false
+            val rdLen = u16(reply, pos + 8)
+            pos += 10
+            if (pos + rdLen > reply.size) return false
+            pos += rdLen
+        }
+        return pos == reply.size
     }
 
-    private fun calculateChecksum(data: ByteArray, offset: Int, length: Int, initialSum: Int): Int {
-        var sum = initialSum
-        var i = offset
-        val end = offset + length
-
-        while (i < end - 1) {
-            val word = ((data[i].toInt() and 0xFF) shl 8) or (data[i + 1].toInt() and 0xFF)
-            sum += word
-            i += 2
+    private fun parseQuestion(dns: ByteArray, offset: Int, end: Int): DnsQuestion? {
+        if (offset + DNS_HEADER_LENGTH > end) return null
+        var pos = offset + DNS_HEADER_LENGTH
+        val sb = StringBuilder()
+        var jumps = 0
+        while (pos < end && jumps++ < 128) {
+            val len = dns[pos].toInt() and 0xFF
+            if (len == 0) {
+                pos++
+                if (pos + 4 > end) return null
+                return DnsQuestion(sb.toString(), u16(dns, pos), u16(dns, pos + 2), pos + 4)
+            }
+            if ((len and 0xC0) == 0xC0) {
+                if (pos + 2 > end) return null
+                val name = DnsWireCodec.readDnsName(dns, pos) ?: return null
+                if (sb.isNotEmpty()) sb.append('.')
+                sb.append(name)
+                pos += 2
+                if (pos + 4 > end) return null
+                return DnsQuestion(sb.toString(), u16(dns, pos), u16(dns, pos + 2), pos + 4)
+            }
+            if ((len and 0xC0) != 0) return null
+            pos++
+            if (pos + len > end) return null
+            if (sb.isNotEmpty()) sb.append('.')
+            for (i in 0 until len) sb.append((dns[pos + i].toInt() and 0xFF).toChar())
+            pos += len
         }
-
-        if (i < end) {
-            val word = (data[i].toInt() and 0xFF) shl 8
-            sum += word
-        }
-
-        while ((sum shr 16) > 0) {
-            sum = (sum and 0xFFFF) + (sum shr 16)
-        }
-
-        return sum
+        return null
     }
 
-    private fun computeUdpChecksum(responseArray: ByteArray, ipHeaderLength: Int, udpOffset: Int, isIpv6: Boolean): Int {
-        responseArray[udpOffset + 6] = 0
-        responseArray[udpOffset + 7] = 0
-
-        val udpLength = ((responseArray[udpOffset + 4].toInt() and 0xFF) shl 8) or (responseArray[udpOffset + 5].toInt() and 0xFF)
-        var sum = 0
-
-        if (isIpv6) {
-            sum = calculateChecksum(responseArray, 8, 32, sum)
-            sum += udpLength
-            sum += 17
-        } else {
-            sum = calculateChecksum(responseArray, 12, 8, sum)
-            sum += 17
-            sum += udpLength
-        }
-
-        sum = calculateChecksum(responseArray, udpOffset, udpLength, sum)
-
-        val checksum = sum.inv() and 0xFFFF
-        return if (checksum == 0) 0xFFFF else checksum
-    }
+    private fun u16(bytes: ByteArray, at: Int): Int =
+        ((bytes[at].toInt() and 0xFF) shl 8) or (bytes[at + 1].toInt() and 0xFF)
 }

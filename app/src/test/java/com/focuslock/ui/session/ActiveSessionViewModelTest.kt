@@ -1,32 +1,45 @@
 package com.focuslock.ui.session
 
+import android.content.Context
+import com.focuslock.data.repository.ScheduleRepository
 import com.focuslock.data.repository.SessionRepository
 import com.focuslock.data.repository.UnlockRepository
-import com.focuslock.domain.usecase.GetSessionRemainingTimeUseCase
-import com.focuslock.domain.usecase.DeactivateSessionUseCase
+import com.focuslock.data.worker.WorkScheduler
 import com.focuslock.domain.model.Session
 import com.focuslock.domain.model.SessionStatus
 import com.focuslock.domain.model.UnlockRequest
 import com.focuslock.domain.model.UnlockRequestStatus
+import com.focuslock.domain.session.SessionEnforcementStateStore
 import com.focuslock.domain.session.SessionProtectionStatus
 import com.focuslock.domain.session.SessionProtectionStatusProvider
+import com.focuslock.domain.usecase.DeactivateSessionUseCase
+import com.focuslock.domain.usecase.GetSessionRemainingTimeUseCase
+import com.focuslock.domain.usecase.ScheduleEngine
+import com.focuslock.domain.watchdog.ForegroundPolicyEvaluator
+import com.focuslock.util.OemBatteryOptimizationHelper
+import com.focuslock.util.PermissionChecker
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.unmockkAll
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.runCurrent
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ActiveSessionViewModelTest {
@@ -36,6 +49,10 @@ class ActiveSessionViewModelTest {
     private val sessionRepository = mockk<SessionRepository>()
     private val unlockRepository = mockk<UnlockRepository>()
     private val deactivateSessionUseCase = mockk<DeactivateSessionUseCase>()
+    private val enforcementStateStore = mockk<SessionEnforcementStateStore>(relaxed = true)
+    private val scheduleRepository = mockk<ScheduleRepository>(relaxed = true)
+    private val workScheduler = mockk<WorkScheduler>(relaxed = true)
+    private val privateDnsFlow = MutableStateFlow(false)
     private val testDispatcher = UnconfinedTestDispatcher()
 
     @Before
@@ -44,41 +61,51 @@ class ActiveSessionViewModelTest {
         every { getSessionRemainingTimeUseCase.invoke() } returns flowOf(-1L)
         every { protectionStatusProvider.getStatus() } returns SessionProtectionStatus(
             vpnPermissionGranted = true,
-            accessibilityEnabled = true,
+            usageStatsGranted = true,
             deviceAdminEnabled = true,
-            batteryOptimizationIgnored = true
+            batteryOptimizationIgnored = true,
+            privateDnsActive = false
         )
         every { sessionRepository.getActiveSession() } returns flowOf(null)
         every { unlockRepository.getLatestRequest(any()) } returns flowOf(null)
+        every { scheduleRepository.isScheduleEnabled() } returns flowOf(false)
+        every { scheduleRepository.getWindows() } returns flowOf(emptyList())
+        every { scheduleRepository.getScheduleUnlockCooldownEndsAt() } returns flowOf(null)
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns false
+        coEvery { scheduleRepository.withScheduleLock(any<suspend () -> Any?>()) } coAnswers {
+            firstArg<suspend () -> Any?>().invoke()
+        }
+        every { enforcementStateStore.privateDnsActiveFlow() } returns privateDnsFlow
+        every { enforcementStateStore.isPrivateDnsActive() } returns false
     }
 
     @After
     fun tearDown() {
         Dispatchers.resetMain()
+        unmockkAll()
     }
+
+    private fun createViewModel() = ActiveSessionViewModel(
+        getSessionRemainingTimeUseCase,
+        protectionStatusProvider,
+        sessionRepository,
+        unlockRepository,
+        deactivateSessionUseCase,
+        enforcementStateStore,
+        scheduleRepository,
+        ScheduleEngine(),
+        workScheduler
+    )
 
     @Test
     fun `remainingTimeMillis emits values from usecase`() = runTest {
-        // Arrange
         every { getSessionRemainingTimeUseCase.invoke() } returns flowOf(5000L, 4000L)
 
-        // Act
-        val viewModel = ActiveSessionViewModel(
-            getSessionRemainingTimeUseCase,
-            protectionStatusProvider,
-            sessionRepository,
-            unlockRepository,
-            deactivateSessionUseCase
-        )
-
-        // Start collecting so SharingStarted.WhileSubscribed triggers
-        val collectJob = launch {
-            viewModel.remainingTimeMillis.collect {}
-        }
+        val viewModel = createViewModel()
+        val collectJob = launch { viewModel.remainingTimeMillis.collect {} }
 
         runCurrent()
 
-        // Assert
         assertEquals(4000L, viewModel.remainingTimeMillis.value)
         collectJob.cancel()
     }
@@ -87,37 +114,88 @@ class ActiveSessionViewModelTest {
     fun `refreshProtectionStatus replaces the cached protection snapshot`() = runTest {
         val refreshed = SessionProtectionStatus(
             vpnPermissionGranted = false,
-            accessibilityEnabled = true,
+            usageStatsGranted = true,
             deviceAdminEnabled = false,
-            batteryOptimizationIgnored = true
+            batteryOptimizationIgnored = true,
+            privateDnsActive = false
         )
         every { protectionStatusProvider.getStatus() } returnsMany listOf(
-            SessionProtectionStatus(true, true, true, true),
+            SessionProtectionStatus(true, true, true, true, false),
             refreshed
         )
 
-        val viewModel = ActiveSessionViewModel(
-            getSessionRemainingTimeUseCase,
-            protectionStatusProvider,
-            sessionRepository,
-            unlockRepository,
-            deactivateSessionUseCase
-        )
-
+        val viewModel = createViewModel()
         viewModel.refreshProtectionStatus()
 
         assertEquals(refreshed, viewModel.protectionStatus.value)
     }
 
     @Test
-    fun `sessionActive emits false when repository has no active session`() = runTest {
-        val viewModel = ActiveSessionViewModel(
-            getSessionRemainingTimeUseCase,
-            protectionStatusProvider,
-            sessionRepository,
-            unlockRepository,
-            deactivateSessionUseCase
+    fun `privateDnsActive updates reactively from SessionEnforcementStateStore`() = runTest {
+        val viewModel = createViewModel()
+
+        privateDnsFlow.value = true
+        runCurrent()
+
+        assertTrue(viewModel.protectionStatus.value.privateDnsActive)
+    }
+
+    @Test
+    fun `battery and private DNS click callbacks grant 90s repair grace synchronously before opening settings`() = runTest {
+        mockkObject(OemBatteryOptimizationHelper)
+        mockkObject(PermissionChecker)
+        val context = mockk<Context>(relaxed = true)
+        val callOrder = mutableListOf<String>()
+        every {
+            enforcementStateStore.grantRepairGrace(ForegroundPolicyEvaluator.REPAIR_GRACE_CEILING_MS, any())
+        } answers { callOrder.add("grantGrace") }
+        every { OemBatteryOptimizationHelper.openBatteryOptimizationSettings(any()) } answers {
+            callOrder.add("openBattery")
+        }
+        every { PermissionChecker.openPrivateDnsSettings(any()) } answers {
+            callOrder.add("openPrivateDns")
+        }
+        every { protectionStatusProvider.getStatus() } returns SessionProtectionStatus(
+            vpnPermissionGranted = true,
+            usageStatsGranted = true,
+            deviceAdminEnabled = true,
+            batteryOptimizationIgnored = false,
+            privateDnsActive = true
         )
+
+        val viewModel = createViewModel()
+
+        viewModel.onBatteryOptimizationClick(context)
+        viewModel.onDisablePrivateDnsClick(context)
+
+        assertEquals(listOf("grantGrace", "openBattery", "grantGrace", "openPrivateDns"), callOrder)
+        verify(exactly = 1) { OemBatteryOptimizationHelper.openBatteryOptimizationSettings(context) }
+        verify(exactly = 1) { PermissionChecker.openPrivateDnsSettings(context) }
+    }
+
+    @Test
+    fun `returning from repair settings clears repair grace`() = runTest {
+        mockkObject(OemBatteryOptimizationHelper)
+        val context = mockk<Context>(relaxed = true)
+        every { OemBatteryOptimizationHelper.openBatteryOptimizationSettings(any()) } returns Unit
+        every { protectionStatusProvider.getStatus() } returns SessionProtectionStatus(
+            vpnPermissionGranted = true,
+            usageStatsGranted = true,
+            deviceAdminEnabled = true,
+            batteryOptimizationIgnored = false,
+            privateDnsActive = false
+        )
+
+        val viewModel = createViewModel()
+        viewModel.onBatteryOptimizationClick(context)
+        viewModel.refreshProtectionStatus()
+
+        verify(exactly = 1) { enforcementStateStore.clearRepairGrace() }
+    }
+
+    @Test
+    fun `sessionActive emits false when repository has no active session`() = runTest {
+        val viewModel = createViewModel()
         val collectJob = launch { viewModel.sessionActive.collect {} }
 
         runCurrent()
@@ -140,13 +218,7 @@ class ActiveSessionViewModelTest {
         every { sessionRepository.getActiveSession() } returns flowOf(session)
         every { unlockRepository.getLatestRequest(session.id) } returns flowOf(request)
 
-        val viewModel = ActiveSessionViewModel(
-            getSessionRemainingTimeUseCase,
-            protectionStatusProvider,
-            sessionRepository,
-            unlockRepository,
-            deactivateSessionUseCase
-        )
+        val viewModel = createViewModel()
         val collectJob = launch { viewModel.activeUnlockInfo.collect {} }
 
         runCurrent()
@@ -164,13 +236,7 @@ class ActiveSessionViewModelTest {
             deactivateSessionUseCase(session.id, SessionStatus.COMPLETED)
         } returns Result.success(Unit)
 
-        val viewModel = ActiveSessionViewModel(
-            getSessionRemainingTimeUseCase,
-            protectionStatusProvider,
-            sessionRepository,
-            unlockRepository,
-            deactivateSessionUseCase
-        )
+        val viewModel = createViewModel()
 
         viewModel.completeCooldownAndKillSession()
         runCurrent()
@@ -184,18 +250,27 @@ class ActiveSessionViewModelTest {
     fun `completeCooldownAndKillSession does nothing without a current session`() = runTest {
         coEvery { sessionRepository.getActiveSessionSync() } returns null
 
-        val viewModel = ActiveSessionViewModel(
-            getSessionRemainingTimeUseCase,
-            protectionStatusProvider,
-            sessionRepository,
-            unlockRepository,
-            deactivateSessionUseCase
-        )
+        val viewModel = createViewModel()
 
         viewModel.completeCooldownAndKillSession()
         runCurrent()
 
         coVerify(exactly = 0) { deactivateSessionUseCase(any(), any()) }
+    }
+
+    @Test
+    fun `completeCooldownAndKillSession disables armed schedule`() = runTest {
+        coEvery { sessionRepository.getActiveSessionSync() } returns null
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+
+        val viewModel = createViewModel()
+
+        viewModel.completeCooldownAndKillSession()
+        runCurrent()
+
+        coVerify(exactly = 1) { scheduleRepository.setScheduleEnabled(false) }
+        coVerify(exactly = 1) { scheduleRepository.clearScheduleUnlockState() }
+        verify(exactly = 1) { workScheduler.cancelScheduleChecks() }
     }
 
     private fun activeSession(id: Long) = Session(
