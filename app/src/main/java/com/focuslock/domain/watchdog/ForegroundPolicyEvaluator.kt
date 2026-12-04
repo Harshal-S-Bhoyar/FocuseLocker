@@ -1,5 +1,7 @@
 package com.focuslock.domain.watchdog
 
+import com.focuslock.domain.apps.BlockedAppExclusions
+
 /**
  * Pure Kotlin foreground enforcement evaluator (no Android/data/Timber dependencies).
  * Maps UsageEvents into resumedPackages, enforces repair grace, and picks block/repair actions.
@@ -323,6 +325,14 @@ object ForegroundPolicyEvaluator {
         return false
     }
 
+    // ponytail: matches MIUI AppLock class prefix; ceiling: misses if UsageEvents omits className or ROM renames class; upgrade: drop com.miui.securitycenter from GUARDED_SETTINGS_PACKAGES
+    private fun isMiuiAppLockForeground(resumedActivityClasses: Set<String>): Boolean {
+        return resumedActivityClasses.any { cls ->
+            val lower = cls.lowercase()
+            "com.miui.applicationlock" in lower || "com.miui.applock" in lower
+        }
+    }
+
     fun evaluate(input: EvalInput): ForegroundDecision {
         val allCriticalOk = input.usageAccessGranted &&
             input.overlayGranted &&
@@ -367,6 +377,9 @@ object ForegroundPolicyEvaluator {
                     break
                 }
                 if (!effectiveGraceOrUi && pkg in input.guardedSettingsPackages) {
+                    if (pkg == BlockedAppExclusions.MIUI_SECURITY_CENTER_PACKAGE && isMiuiAppLockForeground(input.resumedActivityClasses)) {
+                        continue
+                    }
                     blockedPackage = pkg
                     blockReason = "SETTINGS_PROTECTED"
                     break
