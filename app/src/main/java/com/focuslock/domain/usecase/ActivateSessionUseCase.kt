@@ -53,6 +53,7 @@ class ActivateSessionUseCase @Inject constructor(
         val expiresAt = now + durationMillis
         var sessionId: Long? = null
         return try {
+            sessionRuntimeController.ensureRequiredProtectionReady()
             val activeCategories = blockingRepository.getActiveCategoryKeys()
             val blockedApps = appBlockSelectionStore.selected.value.toList()
             // Atomic: a concurrent activation (worker + user tap) can no longer insert a second
