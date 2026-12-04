@@ -72,7 +72,7 @@ fun OnboardingScreen(
                 viewModel.onEventConsumed()
             }
             is OnboardingEvent.NavigateToPermissionRepair -> {
-                onNavigateToPermissions()
+                context.startActivity(com.focuslock.ui.overlay.PermissionRepairActivity.createIntent(context))
                 viewModel.onEventConsumed()
             }
             is OnboardingEvent.StartPermissionEnforcement -> {
