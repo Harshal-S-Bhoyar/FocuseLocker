@@ -11,8 +11,8 @@ class ScheduleNavTest {
         val routes = listOf(
             Screen.ScheduleMode.route,
             Screen.ScheduleEditor.route,
-            Screen.ScheduleConfirm.route,
             Screen.ScheduleManage.route,
+            Screen.ActiveSession.route,
             Screen.KeywordSelection.route,
             Screen.TimerSetup.route
         )
@@ -21,12 +21,10 @@ class ScheduleNavTest {
     }
 
     @Test
-    fun `schedule confirm with a live window hands off to the session confirmation screen`() {
-        // live=true marks the schedule hand-off, so the confirmation screen may enter the window
-        // that is already running instead of activating a second session.
+    fun `schedule verification returns to schedule editor`() {
         assertEquals(
-            Screen.SessionConfirmation.route + "/3600000?live=true",
-            scheduleConfirmNav(3_600_000L)
+            Screen.ScheduleEditor.route,
+            verifyNav(0L).dest
         )
     }
 
@@ -37,11 +35,5 @@ class ScheduleNavTest {
             Screen.SessionConfirmation.route + "/3600000",
             verifyNav(3_600_000L).dest
         )
-    }
-
-    @Test
-    fun `schedule confirm with future window stays in terminal armed state without redirect`() {
-        // Must return null so AppNavigation does not redirect to the CategorySelection wizard.
-        assertEquals(null, scheduleConfirmNav(null))
     }
 }
