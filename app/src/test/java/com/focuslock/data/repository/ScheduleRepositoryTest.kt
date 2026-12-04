@@ -5,11 +5,15 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.focuslock.data.local.FocusDatabase
 import com.focuslock.data.local.entity.ScheduleWindowEntity
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -68,5 +72,95 @@ class ScheduleRepositoryTest {
         repository.deleteAllWindows()
 
         assertTrue(repository.getWindowsSync().isEmpty())
+    }
+
+    @Test
+    fun `withScheduleLock blocks setScheduleEnabled until lock is released`() = runBlocking {
+        repository.setScheduleEnabled(true)
+
+        val lockEntered = CompletableDeferred<Unit>()
+        val releaseLock = CompletableDeferred<Unit>()
+        val disableFinished = CompletableDeferred<Unit>()
+
+        val lockJob = launch {
+            repository.withScheduleLock {
+                lockEntered.complete(Unit)
+                releaseLock.await()
+            }
+        }
+
+        lockEntered.await()
+
+        val disableJob = launch {
+            repository.setScheduleEnabled(false)
+            disableFinished.complete(Unit)
+        }
+
+        yield()
+
+        try {
+            assertFalse(disableFinished.isCompleted)
+            assertTrue(repository.isScheduleEnabledSync())
+        } finally {
+            releaseLock.complete(Unit)
+        }
+
+        lockJob.join()
+        disableJob.join()
+
+        assertTrue(disableFinished.isCompleted)
+        assertFalse(repository.isScheduleEnabledSync())
+    }
+
+    @Test
+    fun `last fired schedule defaults null and updates on save`() = runBlocking {
+        assertNull(repository.getLastFiredSchedule())
+
+        repository.setLastFiredSchedule("1:2026-12-01")
+        assertEquals("1:2026-12-01", repository.getLastFiredSchedule())
+
+        repository.setLastFiredSchedule("2:2026-12-01")
+        assertEquals("2:2026-12-01", repository.getLastFiredSchedule())
+    }
+
+    @Test
+    fun `schedule unlock cooldown ends at persists and clears with null`() = runBlocking {
+        assertNull(repository.getScheduleUnlockCooldownEndsAtSync())
+        assertNull(repository.getScheduleUnlockCooldownEndsAt().first())
+
+        val endsAt = 1_700_000_000_000L
+        repository.setScheduleUnlockCooldownEndsAt(endsAt)
+        assertEquals(endsAt, repository.getScheduleUnlockCooldownEndsAtSync())
+        assertEquals(endsAt, repository.getScheduleUnlockCooldownEndsAt().first())
+
+        repository.setScheduleUnlockCooldownEndsAt(null)
+        assertNull(repository.getScheduleUnlockCooldownEndsAtSync())
+        assertNull(repository.getScheduleUnlockCooldownEndsAt().first())
+    }
+
+    @Test
+    fun `schedule emergency ends at persists and clears with null`() = runBlocking {
+        assertNull(repository.getScheduleEmergencyEndsAtSync())
+
+        val endsAt = 1_700_000_123_456L
+        repository.setScheduleEmergencyEndsAt(endsAt)
+        assertEquals(endsAt, repository.getScheduleEmergencyEndsAtSync())
+
+        repository.setScheduleEmergencyEndsAt(null)
+        assertNull(repository.getScheduleEmergencyEndsAtSync())
+    }
+
+    @Test
+    fun `clearScheduleUnlockState clears cooldown and emergency timestamps`() = runBlocking {
+        repository.setScheduleUnlockCooldownEndsAt(1_700_000_000_000L)
+        repository.setScheduleEmergencyEndsAt(1_700_000_123_456L)
+        repository.setLastFiredSchedule("1:2026-12-01")
+
+        repository.clearScheduleUnlockState()
+
+        assertNull(repository.getScheduleUnlockCooldownEndsAtSync())
+        assertNull(repository.getScheduleUnlockCooldownEndsAt().first())
+        assertNull(repository.getScheduleEmergencyEndsAtSync())
+        assertEquals("1:2026-12-01", repository.getLastFiredSchedule())
     }
 }
