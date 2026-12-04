@@ -44,7 +44,8 @@ const otpEmailLimiter = rateLimit({
   skip: (req) => !(req.body?.email || req.body?.trustedContactEmail),
   keyGenerator: (req) => {
     const email = req.body?.email || req.body?.trustedContactEmail;
-    return `email:${email}`;
+    const normalized = typeof email === "string" ? email.trim().toLowerCase() : "";
+    return `email:${normalized}`;
   },
 });
 
@@ -68,13 +69,16 @@ app.use("/api", contactRoutes);
 app.use("/api", unlockRoutes);
 
 // Global error handler
-app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
-  console.error("Unhandled error:", err);
+app.use((err: Error, req: Request, res: Response, _next: NextFunction) => {
+  const safeMessage = (err.message || "Unknown error")
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[redacted-email]")
+    .replace(/\b\d{6}\b/g, "[redacted-otp]");
+  console.error(`Unhandled error on ${req.method} ${req.path}: ${err.name || "Error"}: ${safeMessage}`);
 
   res.status(500).json({
     message: "Internal server error",
     // Do not leak stack traces in production
-    ...(process.env.NODE_ENV !== "production" ? { error: err.message } : {}),
+    ...(process.env.NODE_ENV !== "production" ? { error: safeMessage } : {}),
   });
 });
 
