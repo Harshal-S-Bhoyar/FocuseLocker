@@ -3,15 +3,17 @@ package com.focuslock.service.overlay
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
+import android.os.Build
 import android.os.IBinder
-import android.provider.Settings
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.WindowManager
+import androidx.annotation.VisibleForTesting
 import androidx.compose.ui.platform.ComposeView
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.Lifecycle
@@ -25,11 +27,18 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.focuslock.MainActivity
 import com.focuslock.R
+import com.focuslock.di.BlockingServiceEntryPoint
+import com.focuslock.domain.session.SessionEnforcementStateStore
+import com.focuslock.domain.watchdog.ForegroundPolicyEvaluator
+import com.focuslock.service.watchdog.PermissionWatchdogService
 import com.focuslock.ui.overlay.PermissionEnforcementScreen
+import com.focuslock.ui.overlay.PermissionRepairActivity
 import com.focuslock.ui.theme.FocusLockTheme
 import com.focuslock.util.OemAutostartHelper
 import com.focuslock.util.PermissionChecker
+import dagger.hilt.android.EntryPointAccessors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,36 +53,64 @@ class PermissionEnforcementService : Service(), LifecycleOwner, ViewModelStoreOw
     companion object {
         const val ACTION_START = "com.focuslock.action.START_ENFORCEMENT"
         const val ACTION_STOP = "com.focuslock.action.STOP_ENFORCEMENT"
+        const val EXTRA_REQUIRE_ACTIVE_SESSION = "com.focuslock.extra.REQUIRE_ACTIVE_SESSION"
         private const val NOTIFICATION_ID = 1004
         private const val CHANNEL_ID = "enforcement_overlay_channel"
         private const val TAG = "SVC_ENFORCEMENT"
 
-        fun start(context: Context) {
-            if (!com.focuslock.util.PermissionChecker.isOverlayPermissionGranted(context)) {
+        @Volatile
+        private var activeInstance: java.lang.ref.WeakReference<PermissionEnforcementService>? = null
+
+        fun hideOverlayIfAttached() {
+            val instance = activeInstance?.get() ?: return
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                instance.hideOverlay()
+            } else {
+                instance.serviceScope.launch { instance.hideOverlay() }
+            }
+        }
+
+        fun start(context: Context, requireActiveSession: Boolean = false): Boolean {
+            if (!PermissionChecker.isOverlayPermissionGranted(context)) {
                 Timber.tag(TAG).w("start: Overlay permission not granted. Aborting service start.")
-                return
+                return PermissionWatchdogService.postCriticalRepairNotification(context)
+            }
+            if (requireActiveSession) {
+                val store = runCatching {
+                    EntryPointAccessors.fromApplication(context.applicationContext, BlockingServiceEntryPoint::class.java)
+                        .sessionEnforcementStateStore()
+                }.getOrNull()
+                if (store != null && !store.isSessionActive()) {
+                    Timber.tag(TAG).d("start: Session no longer active. Aborting service start.")
+                    return false
+                }
             }
             val intent = Intent(context, PermissionEnforcementService::class.java).apply {
                 action = ACTION_START
+                putExtra(EXTRA_REQUIRE_ACTIVE_SESSION, requireActiveSession)
             }
-            // Android 12+ throws when a background caller starts an FGS. Swallowing the throw
-            // keeps the caller alive; the watchdog retries on its next tick.
-            runCatching { context.startForegroundService(intent) }
-                .onFailure { Timber.tag(TAG).e(it, "start: foreground service rejected") }
+            return try {
+                context.startForegroundService(intent)
+                true
+            } catch (e: Exception) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is android.app.ForegroundServiceStartNotAllowedException) {
+                    Timber.tag(TAG).e(e, "start: foreground service rejected on Android 12+")
+                } else {
+                    Timber.tag(TAG).e(e, "start: foreground service rejected")
+                }
+                PermissionWatchdogService.postCriticalRepairNotification(context)
+            }
         }
-        
+
         fun stop(context: Context) {
             Timber.tag(TAG).d("stop: Stopping PermissionEnforcementService")
-            val intent = Intent(context, PermissionEnforcementService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
+            context.stopService(Intent(context, PermissionEnforcementService::class.java))
         }
     }
 
     private lateinit var windowManager: WindowManager
     private var composeView: ComposeView? = null
-    
+
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val store = ViewModelStore()
     private val savedStateRegistryController = SavedStateRegistryController.create(this)
@@ -84,19 +121,35 @@ class PermissionEnforcementService : Service(), LifecycleOwner, ViewModelStoreOw
 
     private val serviceScope = CoroutineScope(Dispatchers.Main + Job())
     private var pollingJob: Job? = null
-    @androidx.annotation.VisibleForTesting
+
+    @VisibleForTesting
     internal var gracePeriodEndTime = 0L
+
+    private var requireActiveSession = false
+
+    private val stateStore: SessionEnforcementStateStore? by lazy { resolveStateStore() }
+
+    private fun currentStateStore(): SessionEnforcementStateStore? = stateStore ?: resolveStateStore()
+
+    private fun resolveStateStore(): SessionEnforcementStateStore? {
+        return runCatching {
+            EntryPointAccessors.fromApplication(applicationContext, BlockingServiceEntryPoint::class.java)
+                .sessionEnforcementStateStore()
+        }.onFailure {
+            Timber.tag(TAG).e(it, "resolveStateStore: failed to resolve EntryPoint")
+        }.getOrNull()
+    }
 
     override fun onCreate() {
         super.onCreate()
-        Timber.tag(TAG).d("onCreate: Service created.")
+        activeInstance = java.lang.ref.WeakReference(this)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        
+
         savedStateRegistryController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-        
+
         createNotificationChannel()
-        if (android.os.Build.VERSION.SDK_INT >= 34) {
+        if (Build.VERSION.SDK_INT >= 34) {
             startForeground(
                 NOTIFICATION_ID,
                 createNotification(),
@@ -108,84 +161,113 @@ class PermissionEnforcementService : Service(), LifecycleOwner, ViewModelStoreOw
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        Timber.tag(TAG).d("onStartCommand: action=${intent?.action}")
         if (intent?.action == ACTION_STOP) {
             hideOverlay()
             stopSelf()
             return START_NOT_STICKY
         }
-        
+
         if (intent?.action == ACTION_START) {
-            showOverlay()
+            requireActiveSession = intent.getBooleanExtra(EXTRA_REQUIRE_ACTIVE_SESSION, false)
+            if (requireActiveSession && currentStateStore()?.isSessionActive() == false) {
+                Timber.tag(TAG).d("onStartCommand: Session no longer active. Stopping enforcement.")
+                hideOverlay()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            if (!isRepairSuppressed()) {
+                showOverlay()
+            }
             startPolling()
         }
-        
+
         return START_NOT_STICKY
+    }
+
+    private fun allCriticalPermissionsGranted(): Boolean {
+        return PermissionChecker.areAllCriticalPermissionsGranted(this)
+    }
+
+    private fun isRepairSuppressed(): Boolean {
+        val nowMs = System.currentTimeMillis()
+        val storeRef = currentStateStore()
+        if (storeRef != null) {
+            return storeRef.isRepairUiForeground() ||
+                ForegroundPolicyEvaluator.isRepairGraceActive(nowMs, storeRef.getRepairGraceUntilMs())
+        }
+        return nowMs < gracePeriodEndTime
     }
 
     private fun startPolling() {
         if (pollingJob?.isActive == true) return
-        
-        Timber.tag(TAG).d("startPolling: Beginning 2s polling loop for accessibility state.")
+
         pollingJob = serviceScope.launch {
             while (isActive) {
-                if (PermissionChecker.isAccessibilityServiceEnabled(this@PermissionEnforcementService)) {
-                    Timber.tag(TAG).i("Accessibility re-enabled. Dismissing enforcement overlay.")
+                if (allCriticalPermissionsGranted() ||
+                    (requireActiveSession && currentStateStore()?.isSessionActive() == false)
+                ) {
                     hideOverlay()
                     stopSelf()
                     break
-                } else if (composeView == null && System.currentTimeMillis() > gracePeriodEndTime) {
-                    // Check if Accessibility is really disabled before re-showing
-                    if (!PermissionChecker.isAccessibilityServiceEnabled(this@PermissionEnforcementService)) {
-                        // ponytail: Naive 15s timeout for Settings escape. Ceiling: 15s fixed window allows temporary escape if user ignores Settings. Upgrade path: Use UsageStatsManager to detect when user leaves com.android.settings to instantly reshow overlay.
-                        Timber.tag(TAG).i("Grace period expired. Re-showing.")
-                        showOverlay()
-                    }
+                } else if (composeView != null && isRepairSuppressed()) {
+                    hideOverlay()
+                } else if (composeView == null && !isRepairSuppressed()) {
+                    showOverlay()
                 }
-                delay(2000L) // Poll every 2 seconds
+                delay(2000L)
             }
         }
     }
 
     private fun showOverlay() {
         if (composeView != null) return
-        Timber.tag(TAG).d("showOverlay: Initializing and showing overlay.")
-        com.focuslock.service.accessibility.FocusAccessibilityService.settingsGuardMode = false
 
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        if (!lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        }
+        if (!lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        }
 
-        composeView = ComposeView(this).apply {
+        val view = ComposeView(this).apply {
             setViewTreeLifecycleOwner(this@PermissionEnforcementService)
             setViewTreeSavedStateRegistryOwner(this@PermissionEnforcementService)
             setViewTreeViewModelStoreOwner(this@PermissionEnforcementService)
-            
+
             setContent {
                 FocusLockTheme {
                     PermissionEnforcementScreen(
                         showAutostartOption = OemAutostartHelper.getAutostartIntentsList(this@PermissionEnforcementService).isNotEmpty(),
-                        onEnableAccessibility = { openAccessibilitySettings() },
-                        onEnableAutostart = { 
-                            gracePeriodEndTime = System.currentTimeMillis() + 15_000L
-                            com.focuslock.service.accessibility.FocusAccessibilityService.settingsGuardMode = true
-                            hideOverlay() // Need to hide overlay so they can interact with settings!
-                            OemAutostartHelper.openAutostartSettings(this@PermissionEnforcementService) 
+                        onRepairPermissions = { openPermissionRepair() },
+                        onEnableAutostart = {
+                            val nowMs = System.currentTimeMillis()
+                            gracePeriodEndTime = nowMs + ForegroundPolicyEvaluator.REPAIR_GRACE_CEILING_MS
+                            currentStateStore()?.grantRepairGrace(ForegroundPolicyEvaluator.REPAIR_GRACE_CEILING_MS, nowMs)
+                            OemAutostartHelper.openAutostartSettings(this@PermissionEnforcementService)
+                            hideOverlay()
                         }
                     )
                 }
             }
         }
-        
-        composeView?.isFocusableInTouchMode = true
-        composeView?.setOnKeyListener { _, keyCode, event ->
+
+        view.isFocusableInTouchMode = true
+        view.setOnKeyListener { _, keyCode, event ->
             if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                // Route BACK to home screen
                 val homeIntent = Intent(Intent.ACTION_MAIN).apply {
                     addCategory(Intent.CATEGORY_HOME)
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK
                 }
-                startActivity(homeIntent)
-                true // Intercept back button
+                try {
+                    startActivity(homeIntent)
+                    hideOverlay()
+                    if (PermissionChecker.areAllCriticalPermissionsGranted(this)) {
+                        stopSelf()
+                    }
+                } catch (e: Exception) {
+                    Timber.tag(TAG).e(e, "Failed to launch Home from enforcement overlay")
+                }
+                true
             } else {
                 false
             }
@@ -196,42 +278,44 @@ class PermissionEnforcementService : Service(), LifecycleOwner, ViewModelStoreOw
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.CENTER
         }
 
         try {
-            Timber.tag(TAG).d("showOverlay: Adding view to WindowManager")
-            windowManager.addView(composeView, params)
+            windowManager.addView(view, params)
+            composeView = view
         } catch (e: Exception) {
+            view.disposeComposition()
             Timber.tag(TAG).e(e, "Unable to show enforcement overlay")
         }
     }
 
-    @androidx.annotation.VisibleForTesting
-    internal fun openAccessibilitySettings() {
-        Timber.tag(TAG).d("openAccessibilitySettings: Requesting accessibility settings.")
+    @VisibleForTesting
+    internal fun openPermissionRepair() {
+        val storeRef = currentStateStore()
+        val prevLocalGrace = gracePeriodEndTime
+        val prevStoreGrace = storeRef?.getRepairGraceUntilMs() ?: 0L
         try {
-            gracePeriodEndTime = System.currentTimeMillis() + 15_000L
-            com.focuslock.service.accessibility.FocusAccessibilityService.settingsGuardMode = true
-            com.focuslock.service.accessibility.FocusAccessibilityService.guardedSettingsPackage = "com.android.settings"
+            val nowMs = System.currentTimeMillis()
+            gracePeriodEndTime = nowMs + ForegroundPolicyEvaluator.REPAIR_GRACE_CEILING_MS
+            storeRef?.grantRepairGrace(ForegroundPolicyEvaluator.REPAIR_GRACE_CEILING_MS, nowMs)
+            // Launch while the overlay window is still attached to keep Android 14/15 BAL exemption.
+            startActivity(PermissionRepairActivity.createIntent(this))
             hideOverlay()
-            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
-            }
-            startActivity(intent)
         } catch (e: Exception) {
-            Timber.tag(TAG).e(e, "Failed to open accessibility settings")
+            gracePeriodEndTime = prevLocalGrace
+            storeRef?.setRepairGraceUntilMs(prevStoreGrace)
+            showOverlay()
+            Timber.tag(TAG).e(e, "Failed to open PermissionRepairActivity")
         }
     }
 
     private fun hideOverlay() {
-        Timber.tag(TAG).d("hideOverlay: Attempting to hide overlay.")
         composeView?.let {
             try {
-                Timber.tag(TAG).d("hideOverlay: Removing view from WindowManager")
                 windowManager.removeView(it)
             } catch (e: Exception) {
                 Timber.tag(TAG).e(e, "Unable to remove enforcement overlay")
@@ -242,21 +326,18 @@ class PermissionEnforcementService : Service(), LifecycleOwner, ViewModelStoreOw
 
     override fun onDestroy() {
         super.onDestroy()
-        Timber.tag(TAG).d("onDestroy: Service destroyed")
+        if (activeInstance?.get() === this) {
+            activeInstance = null
+        }
         serviceScope.cancel()
-        pollingJob?.cancel()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         store.clear()
         hideOverlay()
     }
 
-    override fun onBind(intent: Intent?): IBinder? {
-        Timber.tag(TAG).d("onBind: Binding to service is not supported.")
-        return null
-    }
+    override fun onBind(intent: Intent?): IBinder? = null
 
     private fun createNotificationChannel() {
-        Timber.tag(TAG).d("createNotificationChannel: Setting up notification channel.")
         val channel = NotificationChannel(
             CHANNEL_ID,
             getString(R.string.enforcement_notification_channel),
@@ -269,24 +350,23 @@ class PermissionEnforcementService : Service(), LifecycleOwner, ViewModelStoreOw
     }
 
     private fun createNotification(): Notification {
-        Timber.tag(TAG).d("createNotification: Building foreground notification.")
         // ponytail: no-op PendingIntent prevents default tap→App Info navigation
-        val noOpIntent = android.app.PendingIntent.getActivity(
-            this, 0,
-            Intent(this, com.focuslock.MainActivity::class.java).apply {
+        val noOpIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             },
-            android.app.PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_IMMUTABLE
         )
-        
-        val repairIntent = Intent(this, com.focuslock.MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra("navigate_to", "permissions_repair")
-        }
-        val repairPendingIntent = android.app.PendingIntent.getActivity(
-            this, 1, repairIntent, android.app.PendingIntent.FLAG_IMMUTABLE
+
+        val repairPendingIntent = PendingIntent.getActivity(
+            this,
+            1,
+            PermissionRepairActivity.createIntent(this),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.enforcement_overlay_title))
             .setContentText(getString(R.string.enforcement_overlay_description))

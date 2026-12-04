@@ -12,7 +12,10 @@ import kotlin.random.Random
 
 class BootstrapDns(
     private val vpnService: VpnService? = null,
-    private val fallbackServers: List<String> = com.focuslock.BuildConfig.BOOTSTRAP_FALLBACK_SERVERS.split(",").map { it.trim() }
+    private val fallbackServers: List<String> = com.focuslock.BuildConfig.BOOTSTRAP_FALLBACK_SERVERS
+        .split(",")
+        .map { it.trim() }
+        .filter { it.isNotBlank() }
 ) : Dns {
     private val cache = ConcurrentHashMap<String, Pair<List<InetAddress>, Long>>()
     private val TTL_MS = 5 * 60 * 1000L
@@ -21,15 +24,11 @@ class BootstrapDns(
 
     override fun lookup(hostname: String): List<InetAddress> {
         // Fast-path known DoH endpoints to avoid UDP bootstrap loop
-        if (nextDnsHostname != null && (hostname.endsWith(nextDnsHostname) || hostname == nextDnsHostname)) {
-            return com.focuslock.BuildConfig.NEXTDNS_FASTPATH_IPS.split(",").mapNotNull {
-                try { InetAddress.getByName(it.trim()) } catch (e: Exception) { null }
-            }
+        if (nextDnsHostname != null && (hostname == nextDnsHostname || hostname.endsWith(".$nextDnsHostname"))) {
+            return parseAddressList(com.focuslock.BuildConfig.NEXTDNS_FASTPATH_IPS)
         }
-        if (fallbackDnsHostname != null && hostname == fallbackDnsHostname) {
-            return com.focuslock.BuildConfig.ADGUARD_FASTPATH_IPS.split(",").mapNotNull {
-                try { InetAddress.getByName(it.trim()) } catch (e: Exception) { null }
-            }
+        if (fallbackDnsHostname != null && (hostname == fallbackDnsHostname || hostname.endsWith(".$fallbackDnsHostname"))) {
+            return parseAddressList(com.focuslock.BuildConfig.ADGUARD_FASTPATH_IPS)
         }
 
         val cached = cache[hostname]
@@ -37,7 +36,9 @@ class BootstrapDns(
             return cached.first
         }
 
-        for (server in fallbackServers) {
+        for (rawServer in fallbackServers) {
+            val server = rawServer.trim()
+            if (server.isBlank()) continue
             try {
                 val ipList = resolveRawUdp(hostname, server)
                 if (ipList.isNotEmpty()) {
@@ -49,18 +50,23 @@ class BootstrapDns(
             }
         }
         
-        // Fallback to system DNS
-        try {
-            val systemResult = Dns.SYSTEM.lookup(hostname)
-            if (systemResult.isNotEmpty()) {
-                return systemResult
+        // Only fall back to system DNS when no VPN is active (otherwise Dns.SYSTEM routes into our own TUN)
+        if (vpnService == null) {
+            try {
+                val systemResult = Dns.SYSTEM.lookup(hostname)
+                if (systemResult.isNotEmpty()) {
+                    return systemResult
+                }
+            } catch (e: Exception) {
+                Timber.tag("BootstrapDns").w(e, "System DNS fallback failed for $hostname")
             }
-        } catch (e: Exception) {
-            Timber.tag("BootstrapDns").w(e, "System DNS fallback failed for $hostname")
         }
 
         throw UnknownHostException("Failed to resolve $hostname using bootstrap servers and system fallback")
     }
+
+    private fun parseAddressList(rawCsv: String): List<InetAddress> =
+        rawCsv.split(",").mapNotNull { runCatching { InetAddress.getByName(it.trim()) }.getOrNull() }
 
     private fun resolveRawUdp(hostname: String, dnsServerIp: String): List<InetAddress> {
         var socket: DatagramSocket? = null
@@ -78,6 +84,16 @@ class BootstrapDns(
             val responseData = ByteArray(512)
             val responsePacket = DatagramPacket(responseData, responseData.size)
             socket.receive(responsePacket)
+
+            if (responsePacket.address != serverAddress || responsePacket.port != 53) {
+                throw UnknownHostException("Unexpected DNS responder ${responsePacket.address}:${responsePacket.port}")
+            }
+            if (responsePacket.length < 12 ||
+                responseData[0] != requestData[0] ||
+                responseData[1] != requestData[1]
+            ) {
+                throw UnknownHostException("Mismatched DNS transaction ID from $dnsServerIp")
+            }
 
             return parseDnsResponse(responseData, responsePacket.length)
         } finally {
@@ -118,63 +134,46 @@ class BootstrapDns(
         return data
     }
 
+    private fun skipDnsName(data: ByteArray, startOffset: Int, length: Int): Int? {
+        var offset = startOffset
+        var steps = 0
+        while (offset < length && steps++ < 128) {
+            val len = data[offset].toInt() and 0xFF
+            if (len == 0) return offset + 1
+            if ((len and 0xC0) == 0xC0) return if (offset + 2 <= length) offset + 2 else null
+            if ((len and 0xC0) != 0) return null
+            offset += len + 1
+        }
+        return null
+    }
+
     private fun parseDnsResponse(data: ByteArray, length: Int): List<InetAddress> {
         val result = mutableListOf<InetAddress>()
         if (length < 12) return result
+        if ((data[2].toInt() and 0x80) == 0) return result // Must be QR=1 response
 
         val ancount = ((data[6].toInt() and 0xFF) shl 8) or (data[7].toInt() and 0xFF)
         if (ancount == 0) return result
 
-        var offset = 12
-        // Skip Question Section
-        while (offset < length) {
-            val len = data[offset].toInt() and 0xFF
-            if (len == 0) {
-                offset++
-                break
-            }
-            if ((len and 0xC0) == 0xC0) {
-                offset += 2
-                break
-            }
-            offset += len + 1
-        }
+        var offset = skipDnsName(data, 12, length) ?: return result
         offset += 4 // Skip QTYPE and QCLASS
+        if (offset > length) return result
 
         // Parse Answer Section
         for (i in 0 until ancount) {
             if (offset >= length) break
-            
-            // Skip Name
-            while (offset < length) {
-                val len = data[offset].toInt() and 0xFF
-                if (len == 0) {
-                    offset++
-                    break
-                }
-                if ((len and 0xC0) == 0xC0) {
-                    offset += 2
-                    break
-                }
-                offset += len + 1
-            }
-
+            offset = skipDnsName(data, offset, length) ?: break
             if (offset + 10 > length) break
 
             val type = ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
-            offset += 2
-            
-            // Skip Class and TTL
-            offset += 6
-            
-            val rdlength = ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
-            offset += 2
+            val rdlength = ((data[offset + 8].toInt() and 0xFF) shl 8) or (data[offset + 9].toInt() and 0xFF)
+            offset += 10
 
             if (type == 1 && rdlength == 4 && offset + 4 <= length) { // A record
                 val ipBytes = data.copyOfRange(offset, offset + 4)
                 result.add(InetAddress.getByAddress(ipBytes))
             }
-            
+
             offset += rdlength
         }
         return result
