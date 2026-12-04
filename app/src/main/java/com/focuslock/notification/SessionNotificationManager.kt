@@ -1,16 +1,14 @@
 package com.focuslock.notification
 
-import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
-import android.content.pm.PackageManager
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import androidx.work.ForegroundInfo
 import com.focuslock.R
+import com.focuslock.util.PermissionChecker
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -26,6 +24,7 @@ class SessionNotificationManager @Inject constructor(
         // 1002 is taken by BlockingOverlayService's foreground notification; a
         // collision there would silently replace the scheduled-start notice.
         const val SCHEDULE_NOTICE_ID = 1005
+        const val SCHEDULE_CHECK_NOTIFICATION_ID = 1007
     }
 
     private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -66,29 +65,25 @@ class SessionNotificationManager @Inject constructor(
     }
 
     fun updateNotification(remainingMillis: Long) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
+        if (!PermissionChecker.isNotificationPermissionGranted(context)) return
         notificationManager.notify(NOTIFICATION_ID, getNotification(remainingMillis))
     }
 
     fun getForegroundInfo(remainingMillis: Long): ForegroundInfo =
         ForegroundInfo(NOTIFICATION_ID, getNotification(remainingMillis))
 
+    fun getScheduleCheckForegroundInfo(): ForegroundInfo {
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_focuslock_secure)
+            .setContentTitle(context.getString(R.string.app_name))
+            .setContentText(context.getString(R.string.notification_channel_name))
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+        return ForegroundInfo(SCHEDULE_CHECK_NOTIFICATION_ID, notification)
+    }
+
     fun notifyScheduleFired(ruleLabel: String) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
+        if (!PermissionChecker.isNotificationPermissionGranted(context)) return
         val notice = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_focuslock_secure)
             .setContentTitle(context.getString(R.string.notification_title))
