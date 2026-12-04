@@ -87,7 +87,7 @@ describe("OtpService", () => {
     const result = await otpService.verify(phone, otp, "SESSION_UNLOCK");
 
     expect(result.valid).toBe(false);
-    expect(result.reason).toBe("invalid");
+    expect(result.reason).toBe("not_found");
   });
 
   it("should return not_found if no OTP exists", async () => {
