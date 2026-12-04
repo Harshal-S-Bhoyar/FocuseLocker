@@ -30,7 +30,6 @@
 
 # Keep Service classes
 -keep class * extends android.app.Service
--keep class * extends android.accessibilityservice.AccessibilityService
 -keep class * extends android.net.VpnService
 -keep class * extends android.app.admin.DeviceAdminReceiver
 
