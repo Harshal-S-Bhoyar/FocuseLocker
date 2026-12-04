@@ -114,6 +114,19 @@ class DnsPacketParserTest {
         assertNull(domain) // Should abort because it exceeds 254 chars
     }
 
+    @Test
+    fun `extractDomainName rejects IPv4 IHL below 5 and qdCount != 1`() {
+        val base = hexStringToByteArray(
+            "4500003b000040004011b74a7f0000017f000001dfa200350027fe56" +
+                "12340100000100000000000007626c6f636b656403636f6d0000010001"
+        )
+        val badIhl = base.copyOf().apply { this[0] = 0x44.toByte() } // IHL=4 (<5)
+        assertNull(DnsPacketParser.extractDomainName(ByteBuffer.wrap(badIhl), badIhl.size))
+
+        val multiQd = base.copyOf().apply { this[33] = 0x02.toByte() } // QDCOUNT=2
+        assertNull(DnsPacketParser.extractDomainName(ByteBuffer.wrap(multiQd), multiQd.size))
+    }
+
     private fun hexStringToByteArray(s: String): ByteArray {
         val len = s.length
         val data = ByteArray(len / 2)

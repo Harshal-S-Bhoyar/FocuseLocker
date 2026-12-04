@@ -69,6 +69,7 @@ class VpnDnsTtlCorrectnessTest {
         pfdServer = sockets[1]
 
         okHttpClient = mockk()
+        every { okHttpClient.followSslRedirects } returns false
         val reqSlot = io.mockk.slot<Request>()
         val mockCall = mockk<okhttp3.Call>()
         every { okHttpClient.newCall(capture(reqSlot)) } returns mockCall
@@ -90,7 +91,6 @@ class VpnDnsTtlCorrectnessTest {
         val dnsConfig = DnsConfig("10.0.0.2", "fd00:1:fd00:1:fd00:1:fd00:1", "https://dns.nextdns.io/71421a")
 
         vpnPacketLoop = VpnPacketLoop(
-            vpnService = mockk(relaxed = true),
             vpnInterface = pfdServer,
             dnsConfig = dnsConfig,
             okHttpClient = okHttpClient,
