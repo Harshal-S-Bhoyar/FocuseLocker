@@ -59,6 +59,11 @@ class ScheduleJourneyTest {
         var activeSession: Boolean = false
         private var breachCount: Int = 0
         private var penaltyEnd: Long = 0L
+        private var browserForeground: Boolean = false
+        private var repairGraceUntilMs: Long = 0L
+        private var repairUiForeground: Boolean = false
+        private var privateDnsActive: Boolean = false
+        private val privateDnsFlow = kotlinx.coroutines.flow.MutableStateFlow(false)
 
         override fun isSessionActive(): Boolean = activeSession
         override fun setSessionActive(isActive: Boolean) {
@@ -78,6 +83,29 @@ class ScheduleJourneyTest {
         override fun setPenaltyEndTime(timeMillis: Long) {
             penaltyEnd = timeMillis
         }
+
+        override fun isBrowserForeground(): Boolean = browserForeground
+        override fun setBrowserForeground(isForeground: Boolean) {
+            browserForeground = isForeground
+        }
+
+        override fun getRepairGraceUntilMs(): Long = repairGraceUntilMs
+        override fun setRepairGraceUntilMs(untilMs: Long) {
+            repairGraceUntilMs = untilMs
+        }
+
+        override fun isRepairUiForeground(): Boolean = repairUiForeground
+        override fun setRepairUiForeground(isForeground: Boolean) {
+            repairUiForeground = isForeground
+        }
+
+        override fun isPrivateDnsActive(): Boolean = privateDnsActive
+        override fun setPrivateDnsActive(active: Boolean) {
+            privateDnsActive = active
+            privateDnsFlow.value = active
+        }
+
+        override fun privateDnsActiveFlow(): kotlinx.coroutines.flow.StateFlow<Boolean> = privateDnsFlow
     }
 
     private lateinit var context: Context
@@ -105,7 +133,7 @@ class ScheduleJourneyTest {
         enforcementStore = RecordingEnforcementStateStore()
         notificationManager = SessionNotificationManager(context)
         runtimeController = SessionRuntimeController(context, notificationManager, enforcementStore)
-        scheduler = WorkScheduler(context)
+        scheduler = WorkScheduler(context, scheduleRepository, ScheduleAlarmScheduler(context, ScheduleEngine()))
         val blockingRepository = BlockingRepository(
             database.blockedKeywordDao(),
             database.blockedCategoryDao(),
@@ -130,7 +158,10 @@ class ScheduleJourneyTest {
         sessionRepository.getActiveSessionSync()?.let {
             deactivateSessionUseCase(it.id, SessionStatus.CANCELLED)
         }
+        scheduler.cancelScheduleChecks()
         scheduler.cancelSessionTimers()
+        context.getSystemService(NotificationManager::class.java)
+            ?.cancel(SessionNotificationManager.SCHEDULE_NOTICE_ID)
         PermissionWatchdogService.stop(context)
         database.close()
     }
@@ -185,12 +216,20 @@ class ScheduleJourneyTest {
         scheduleRepository.setScheduleEnabled(true)
 
         Assume.assumeTrue(
-            "needs accessibility service for schedule fire",
-            PermissionChecker.isAccessibilityServiceEnabled(context)
+            "needs usage access for schedule fire",
+            PermissionChecker.isUsageAccessGranted(context)
         )
         Assume.assumeTrue(
             "needs overlay permission for schedule fire",
             PermissionChecker.isOverlayPermissionGranted(context)
+        )
+        Assume.assumeTrue(
+            "needs device admin for schedule fire",
+            PermissionChecker.isDeviceAdminEnabled(context)
+        )
+        Assume.assumeTrue(
+            "needs VPN permission for schedule fire",
+            PermissionChecker.isVpnPermissionGranted(context)
         )
 
         val fireResult = buildScheduleCheckWorker().doWork()
