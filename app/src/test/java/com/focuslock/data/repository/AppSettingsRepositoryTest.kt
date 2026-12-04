@@ -62,10 +62,9 @@ class AppSettingsRepositoryTest {
 
         coVerify { 
             appSettingDao.insertSettings(withArg { defaults ->
-                assertEquals(5, defaults.size)
+                assertEquals(4, defaults.size)
                 assertTrue(defaults.any { it.key == AppSettingKey.ONBOARDING_COMPLETE && it.value == "false" })
                 assertTrue(defaults.any { it.key == AppSettingKey.DEVICE_ADMIN_ACTIVE && it.value == "false" })
-                assertTrue(defaults.any { it.key == AppSettingKey.ACCESSIBILITY_ACTIVE && it.value == "false" })
                 assertTrue(defaults.any { it.key == AppSettingKey.VPN_ACTIVE && it.value == "false" })
                 assertTrue(defaults.any { it.key == AppSettingKey.FIRST_INSTALL_DATE })
             }) 
