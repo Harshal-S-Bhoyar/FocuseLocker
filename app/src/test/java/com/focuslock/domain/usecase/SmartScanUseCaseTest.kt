@@ -33,7 +33,8 @@ class SmartScanUseCaseTest {
     fun setup() {
         fetcher = mockk()
         blockingRepository = mockk(relaxed = true)
-        keywordScanner = mockk()
+        keywordScanner = mockk(relaxed = true)
+        every { keywordScanner.isReady() } returns true
 
         useCase = SmartScanUseCase(fetcher, blockingRepository, keywordScanner)
     }
@@ -239,5 +240,249 @@ class SmartScanUseCaseTest {
 
         val secondResult = useCase("https://store.steampowered.com", listOf("game"), listOf("GAMING"))
         assertEquals(SmartScanResult.Clean, secondResult)
+    }
+
+    @Test
+    fun `invoke with persistCleanCache false caches in memory without writing CLEAN_CACHE to DB`() = runTest {
+        coEvery { blockingRepository.getCachedDomainStatus("clean.example.com", emptyList()) } returns null
+        coEvery { fetcher.fetchPageSignals("https://clean.example.com") } returns FetchOutcome.Success(
+            mapOf("page_title" to "Safe Article")
+        )
+        every { keywordScanner.scan(any()) } returns null
+
+        val result = useCase(
+            urlStr = "https://clean.example.com",
+            activeKeywords = listOf("casino"),
+            activeCategories = emptyList(),
+            persistCleanCache = false
+        )
+        val secondResult = useCase(
+            urlStr = "https://clean.example.com",
+            activeKeywords = listOf("casino"),
+            activeCategories = emptyList(),
+            persistCleanCache = false
+        )
+
+        assertEquals(SmartScanResult.Clean, result)
+        assertEquals(SmartScanResult.Clean, secondResult)
+        coVerify(exactly = 1) { fetcher.fetchPageSignals("https://clean.example.com") }
+        coVerify(exactly = 0) {
+            blockingRepository.addAutoBlockedDomain(any(), any(), "CLEAN_CACHE", any())
+        }
+    }
+
+    @Test
+    fun `invoke ensures keywordScanner is built synchronously before scanning`() = runTest {
+        coEvery { blockingRepository.getCachedDomainStatus("example.com", emptyList()) } returns null
+        coEvery { fetcher.fetchPageSignals("https://example.com") } returns FetchOutcome.Success(
+            mapOf("page_title" to "Casino")
+        )
+        every { keywordScanner.ensureBuilt(listOf("casino")) } returns 1L
+        every { keywordScanner.policyVersion() } returns 1L
+        every { keywordScanner.currentNormalizedKeywords() } returns listOf("casino")
+        every { keywordScanner.scan(any()) } returns Pair("casino", "page_title")
+
+        val result = useCase("https://example.com", listOf("casino"))
+
+        assertTrue(result is SmartScanResult.Blocked)
+        io.mockk.verify(exactly = 1) { keywordScanner.ensureBuilt(listOf("casino")) }
+    }
+
+    @Test
+    fun `ensureBuilt keeps policyVersion unchanged for repeated identical keywords`() = runTest {
+        val realScanner = KeywordScanner(object : com.focuslock.domain.repository.SynonymRepository {
+            override fun getSynonyms(): Map<String, List<String>> = emptyMap()
+        })
+
+        val v1 = realScanner.ensureBuilt(listOf("Casino", "  poker "))
+        val v2 = realScanner.ensureBuilt(listOf("poker", "casino"))
+        val v3 = realScanner.ensureBuilt(listOf("poker", "slots"))
+
+        assertEquals(1L, v1)
+        assertEquals(1L, v2)
+        assertEquals(2L, v3)
+    }
+
+    @Test
+    fun `invoke skips regional search engine www_google_co_uk without fetching`() = runTest {
+        val result = useCase("https://www.google.co.uk", listOf("casino"))
+
+        assertEquals(SmartScanResult.Clean, result)
+        coVerify(exactly = 0) { fetcher.fetchPageSignals(any()) }
+    }
+
+    @Test
+    fun `invoke discards mid-fetch keyword policy swap without writing PERMANENT or caching stale result`() = runTest {
+        val realScanner = KeywordScanner(object : com.focuslock.domain.repository.SynonymRepository {
+            override fun getSynonyms(): Map<String, List<String>> = emptyMap()
+        })
+        realScanner.rebuild(listOf("casino"))
+        val realUseCase = SmartScanUseCase(fetcher, blockingRepository, realScanner)
+
+        coEvery { blockingRepository.getCachedDomainStatus("race.example.com", listOf("GAMING")) } returns null
+        coEvery { fetcher.fetchPageSignals("https://race.example.com") } coAnswers {
+            realScanner.rebuild(listOf("poker"))
+            FetchOutcome.Success(mapOf("page_title" to "Best Casino and Poker"))
+        }
+
+        val result = realUseCase("https://race.example.com", listOf("casino"), listOf("GAMING"))
+
+        assertEquals(SmartScanResult.FetchFailed("policy_changed"), result)
+        coVerify(exactly = 0) { blockingRepository.addAutoBlockedDomain(any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `memory cache does not reuse scan result across different keyword snapshots`() = runTest {
+        val realScanner = KeywordScanner(object : com.focuslock.domain.repository.SynonymRepository {
+            override fun getSynonyms(): Map<String, List<String>> = emptyMap()
+        })
+        val realUseCase = SmartScanUseCase(fetcher, blockingRepository, realScanner)
+
+        coEvery { blockingRepository.getCachedDomainStatus("split.example.com", listOf("GAMING")) } returns null
+        coEvery { fetcher.fetchPageSignals("https://split.example.com") } returns FetchOutcome.Success(
+            mapOf("page_title" to "Poker strategy guide")
+        )
+
+        val first = realUseCase("https://split.example.com", listOf("casino"), listOf("GAMING"), persistCleanCache = false)
+        assertEquals(SmartScanResult.Clean, first)
+
+        val second = realUseCase("https://split.example.com", listOf("poker"), listOf("GAMING"), persistCleanCache = false)
+        assertTrue(second is SmartScanResult.Blocked)
+        assertEquals("poker", (second as SmartScanResult.Blocked).keyword)
+    }
+
+    @Test
+    fun `direct SmartScanUseCase rebuilds scanner after empty rebuild`() = runTest {
+        val realScanner = KeywordScanner(object : com.focuslock.domain.repository.SynonymRepository {
+            override fun getSynonyms(): Map<String, List<String>> = emptyMap()
+        })
+        realScanner.rebuild(emptyList())
+        assertTrue(realScanner.isReady())
+        val realUseCase = SmartScanUseCase(fetcher, blockingRepository, realScanner)
+
+        coEvery { blockingRepository.getCachedDomainStatus("empty-rebuild.example.com", emptyList()) } returns null
+        coEvery { fetcher.fetchPageSignals("https://empty-rebuild.example.com") } returns FetchOutcome.Success(
+            mapOf("page_title" to "Best Casino Guide")
+        )
+
+        val result = realUseCase("https://empty-rebuild.example.com", listOf("casino"), persistCleanCache = false)
+        assertTrue(result is SmartScanResult.Blocked)
+        assertEquals("casino", (result as SmartScanResult.Blocked).keyword)
+    }
+
+    @Test
+    fun `invoke discards mid-fetch swap to empty keyword list`() = runTest {
+        val realScanner = KeywordScanner(object : com.focuslock.domain.repository.SynonymRepository {
+            override fun getSynonyms(): Map<String, List<String>> = emptyMap()
+        })
+        realScanner.rebuild(listOf("casino"))
+        val realUseCase = SmartScanUseCase(fetcher, blockingRepository, realScanner)
+
+        coEvery { blockingRepository.getCachedDomainStatus("swap-empty.example.com", listOf("GAMING")) } returns null
+        coEvery { fetcher.fetchPageSignals("https://swap-empty.example.com") } coAnswers {
+            realScanner.rebuild(emptyList())
+            FetchOutcome.Success(mapOf("page_title" to "Best Casino Guide"))
+        }
+
+        val swappedToEmpty = realUseCase("https://swap-empty.example.com", listOf("casino"), listOf("GAMING"))
+        assertEquals(SmartScanResult.FetchFailed("policy_changed"), swappedToEmpty)
+        coVerify(exactly = 0) { blockingRepository.addAutoBlockedDomain("swap-empty.example.com", any(), any(), any()) }
+    }
+
+    @Test
+    fun `invoke does not cache transient FetchError or FetchTimeout in memoryCache`() = runTest {
+        coEvery { blockingRepository.getCachedDomainStatus("retry.example.com", listOf("GAMING")) } returns null
+        coEvery { fetcher.fetchPageSignals("https://retry.example.com") } returnsMany listOf(
+            FetchOutcome.FetchError("HTTP error: 403"),
+            FetchOutcome.FetchTimeout,
+            FetchOutcome.Success(mapOf("page_title" to "Casino Bonus"))
+        )
+        every { keywordScanner.scan(any()) } returns Pair("casino", "page_title")
+
+        val first = useCase("https://retry.example.com", listOf("casino"), listOf("GAMING"))
+        val second = useCase("https://retry.example.com", listOf("casino"), listOf("GAMING"))
+        val third = useCase("https://retry.example.com", listOf("casino"), listOf("GAMING"))
+
+        assertTrue(first is SmartScanResult.FetchFailed)
+        assertTrue(second is SmartScanResult.FetchFailed)
+        assertTrue(third is SmartScanResult.Blocked)
+        coVerify(exactly = 3) { fetcher.fetchPageSignals("https://retry.example.com") }
+    }
+
+    @Test
+    fun `invoke returns FetchFailed invalid_url on malformed url and propagates addAutoBlockedDomain failure`() = runTest {
+        val invalid = useCase("not a valid url :::", listOf("casino"))
+        assertEquals(SmartScanResult.FetchFailed("invalid_url"), invalid)
+
+        coEvery { blockingRepository.getCachedDomainStatus("db-write-fail.example.com", emptyList()) } returns null
+        coEvery { fetcher.fetchPageSignals("https://db-write-fail.example.com") } returns FetchOutcome.Success(
+            mapOf("page_title" to "Casino")
+        )
+        every { keywordScanner.scan(any()) } returns Pair("casino", "page_title")
+        coEvery { blockingRepository.addAutoBlockedDomain(any(), any(), any(), any()) } throws RuntimeException("disk full")
+
+        val res = useCase("https://db-write-fail.example.com", listOf("casino"))
+        assertEquals(SmartScanResult.FetchFailed("db_error"), res)
+    }
+
+    @Test
+    fun `memory cache does not collide between comma-containing keyword and separate keywords`() = runTest {
+        val realScanner = KeywordScanner(object : com.focuslock.domain.repository.SynonymRepository {
+            override fun getSynonyms(): Map<String, List<String>> = emptyMap()
+        })
+        val realUseCase = SmartScanUseCase(fetcher, blockingRepository, realScanner)
+        coEvery { blockingRepository.getCachedDomainStatus("comma.example.com", emptyList()) } returns null
+        coEvery { fetcher.fetchPageSignals("https://comma.example.com") } returns FetchOutcome.Success(
+            mapOf("page_title" to "alpha beta")
+        )
+
+        val first = realUseCase("https://comma.example.com", listOf("alpha,beta"), persistCleanCache = false)
+        assertEquals(SmartScanResult.Clean, first)
+
+        val second = realUseCase("https://comma.example.com", listOf("alpha", "beta"), persistCleanCache = false)
+        assertTrue(second is SmartScanResult.Blocked)
+        assertEquals("alpha", (second as SmartScanResult.Blocked).keyword)
+    }
+
+    @Test
+    fun `persistCleanCache false ignores stale CLEAN_CACHE DB rows and scans fresh`() = runTest {
+        coEvery { blockingRepository.getCachedDomainStatus("stale-clean.example.com", emptyList()) } returns "CLEAN_CACHE"
+        coEvery { fetcher.fetchPageSignals("https://stale-clean.example.com") } returns FetchOutcome.Success(
+            mapOf("page_title" to "Casino")
+        )
+        every { keywordScanner.scan(any()) } returns Pair("casino", "page_title")
+
+        val res = useCase("https://stale-clean.example.com", listOf("casino"), persistCleanCache = false)
+        assertTrue(res is SmartScanResult.Blocked)
+        assertEquals("casino", (res as SmartScanResult.Blocked).keyword)
+    }
+
+    @Test
+    fun `older scan invalidated during fetch cannot persist PERMANENT rule`() = runTest {
+        val realScanner = KeywordScanner(object : com.focuslock.domain.repository.SynonymRepository {
+            override fun getSynonyms(): Map<String, List<String>> = emptyMap()
+        })
+        val realUseCase = SmartScanUseCase(fetcher, blockingRepository, realScanner)
+        var allowed = true
+        coEvery { blockingRepository.getCachedDomainStatus("late-revoke.example.com", emptyList()) } returns null
+        coEvery { fetcher.fetchPageSignals("https://late-revoke.example.com") } returns FetchOutcome.Success(
+            mapOf("page_title" to "Casino")
+        )
+        coEvery { blockingRepository.addAutoBlockedDomain(any(), any(), any(), any()) } coAnswers { Unit }
+
+        // Revoke permission right when shouldCommit is checked at persistence boundary
+        var checks = 0
+        val res = realUseCase(
+            urlStr = "https://late-revoke.example.com",
+            activeKeywords = listOf("casino"),
+            persistCleanCache = false,
+            shouldCommit = {
+                checks++
+                if (checks >= 3) allowed = false
+                allowed
+            }
+        )
+        assertEquals(SmartScanResult.FetchFailed("policy_changed"), res)
+        coVerify(exactly = 0) { blockingRepository.addAutoBlockedDomain(any(), any(), any(), any()) }
     }
 }
