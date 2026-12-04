@@ -49,27 +49,7 @@ object NetworkModule {
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
-            .followRedirects(false)
-            .followSslRedirects(false)
             .proxy(java.net.Proxy.NO_PROXY)
-            .addInterceptor { chain ->
-                var request = chain.request()
-                var response = chain.proceed(request)
-                var redirectCount = 0
-
-                while (response.isRedirect) {
-                    redirectCount++
-                    if (redirectCount > 3) {
-                        throw java.io.IOException("Too many redirects: $redirectCount")
-                    }
-                    val location = response.header("Location") ?: break
-                    val redirectUrl = request.url.resolve(location) ?: break
-                    response.close()
-                    request = request.newBuilder().url(redirectUrl).build()
-                    response = chain.proceed(request)
-                }
-                response
-            }
             .addInterceptor(
                 HttpLoggingInterceptor().apply {
                     level = if (BuildConfig.DEBUG) {
