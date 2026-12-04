@@ -17,6 +17,7 @@ class ForegroundPolicyEvaluatorTest {
         isInteractive: Boolean = true,
         sessionActive: Boolean = true,
         resumedPackages: Set<String> = emptySet(),
+        resumedActivityClasses: Set<String> = emptySet(),
         singleShotFallbackPkg: String? = null,
         blockedApps: Set<String> = emptySet(),
         usageAccessGranted: Boolean = true,
@@ -31,6 +32,7 @@ class ForegroundPolicyEvaluatorTest {
         isInteractive = isInteractive,
         sessionActive = sessionActive,
         resumedPackages = resumedPackages,
+        resumedActivityClasses = resumedActivityClasses,
         singleShotFallbackPkg = singleShotFallbackPkg,
         blockedApps = blockedApps,
         guardedSettingsPackages = BlockedAppExclusions.GUARDED_SETTINGS_PACKAGES,
@@ -527,5 +529,48 @@ class ForegroundPolicyEvaluatorTest {
         )
         assertEquals(setOf("com.app"), resumed)
         assertEquals(1, activities["com.app.Main"]?.resumeCount)
+    }
+
+    @Test
+    fun `evaluate skips SETTINGS_PROTECTED for miui securitycenter when App Lock activity is foreground`() {
+        val appLockOnly = ForegroundPolicyEvaluator.evaluate(
+            evalInput(
+                resumedPackages = setOf("com.miui.securitycenter"),
+                resumedActivityClasses = setOf("com.miui.applicationlock.ConfirmAccessControl"),
+                blockedApps = setOf("com.android.vending")
+            )
+        )
+        assertNull(appLockOnly.blockedForegroundPackage)
+        assertNull(appLockOnly.blockReason)
+
+        val withBlockedApp = ForegroundPolicyEvaluator.evaluate(
+            evalInput(
+                resumedPackages = setOf("com.miui.securitycenter", "com.android.vending"),
+                resumedActivityClasses = setOf("com.miui.applicationlock.ConfirmAccessControl"),
+                blockedApps = setOf("com.android.vending")
+            )
+        )
+        assertEquals("com.android.vending", withBlockedApp.blockedForegroundPackage)
+        assertEquals("APP_BLOCKED", withBlockedApp.blockReason)
+
+        val nonAppLockSecurity = ForegroundPolicyEvaluator.evaluate(
+            evalInput(
+                resumedPackages = setOf("com.miui.securitycenter"),
+                resumedActivityClasses = setOf("com.miui.securityscan.MainActivity"),
+                blockedApps = setOf("com.android.vending")
+            )
+        )
+        assertEquals("com.miui.securitycenter", nonAppLockSecurity.blockedForegroundPackage)
+        assertEquals("SETTINGS_PROTECTED", nonAppLockSecurity.blockReason)
+
+        val unrelatedAppLockClass = ForegroundPolicyEvaluator.evaluate(
+            evalInput(
+                resumedPackages = setOf("com.miui.securitycenter"),
+                resumedActivityClasses = setOf("com.other.applock.MainActivity"),
+                blockedApps = setOf("com.android.vending")
+            )
+        )
+        assertEquals("com.miui.securitycenter", unrelatedAppLockClass.blockedForegroundPackage)
+        assertEquals("SETTINGS_PROTECTED", unrelatedAppLockClass.blockReason)
     }
 }

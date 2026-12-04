@@ -1,6 +1,7 @@
 package com.focuslock.domain.usecase
 
 import com.focuslock.domain.model.UnlockRequestStatus
+import com.focuslock.data.repository.ScheduleRepository
 import com.focuslock.data.repository.UnlockRepository
 import com.focuslock.data.repository.SessionRepository
 import com.focuslock.data.worker.WorkScheduler
@@ -20,6 +21,7 @@ class VerifyUnlockOtpUseCaseTest {
     private lateinit var unlockRepository: UnlockRepository
     private lateinit var sessionRepository: SessionRepository
     private lateinit var workScheduler: WorkScheduler
+    private lateinit var scheduleRepository: ScheduleRepository
     private lateinit var useCase: VerifyUnlockOtpUseCase
 
     @Before
@@ -27,10 +29,15 @@ class VerifyUnlockOtpUseCaseTest {
         unlockRepository = mockk(relaxed = true)
         sessionRepository = mockk(relaxed = true)
         workScheduler = mockk(relaxed = true)
+        scheduleRepository = mockk(relaxed = true)
+        coEvery { scheduleRepository.withScheduleLock(any<suspend () -> Any?>()) } coAnswers {
+            firstArg<suspend () -> Any?>().invoke()
+        }
         useCase = VerifyUnlockOtpUseCase(
             unlockRepository = unlockRepository,
             sessionRepository = sessionRepository,
-            workScheduler = workScheduler
+            workScheduler = workScheduler,
+            scheduleRepository = scheduleRepository
         )
     }
 
@@ -154,5 +161,32 @@ class VerifyUnlockOtpUseCaseTest {
         // Assert
         assertTrue(result is VerifyUnlockResult.Error)
         assertEquals("Network error. Please try again.", (result as VerifyUnlockResult.Error).message)
+    }
+
+    @Test
+    fun `invoke persists schedule cooldown timestamp when schedule is enabled`() = runTest {
+        coEvery { unlockRepository.incrementOtpAttempts(1L) } returns 1
+        coEvery { unlockRepository.verifyOtp("+1234567890", "123456") } returns Result.success(true)
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns true
+
+        val result = useCase(1L, "+1234567890", "123456")
+
+        assertEquals(VerifyUnlockResult.Valid, result)
+        coVerify(exactly = 1) { scheduleRepository.setScheduleUnlockCooldownEndsAt(any()) }
+    }
+
+    @Test
+    fun `invoke treats HttpException 400 as rejected OTP and marks FAILED at 3rd attempt`() = runTest {
+        val http400 = retrofit2.HttpException(
+            retrofit2.Response.error<Any>(400, okhttp3.ResponseBody.create(null, """{"valid":false}"""))
+        )
+        coEvery { unlockRepository.verifyOtp("+1234567890", "123456") } returns Result.failure(http400)
+
+        coEvery { unlockRepository.incrementOtpAttempts(1L) } returns 1
+        assertEquals(VerifyUnlockResult.Invalid, useCase(1L, "+1234567890", "123456"))
+
+        coEvery { unlockRepository.incrementOtpAttempts(1L) } returns 3
+        assertEquals(VerifyUnlockResult.MaxAttemptsReached, useCase(1L, "+1234567890", "123456"))
+        coVerify(exactly = 1) { unlockRepository.updateStatus(1L, UnlockRequestStatus.FAILED) }
     }
 }
