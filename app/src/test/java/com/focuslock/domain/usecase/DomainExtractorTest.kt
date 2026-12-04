@@ -49,4 +49,11 @@ class DomainExtractorTest {
         assertNull(DomainExtractor.extract(""))
         assertNull(DomainExtractor.extract("http://"))
     }
+
+    @Test
+    fun extract_preservesSharedHostingTenantAndStripsTrailingDot() {
+        assertEquals("alice.github.io", DomainExtractor.extract("https://alice.github.io"))
+        assertEquals("alice.github.io", DomainExtractor.extract("https://www.alice.github.io."))
+        assertEquals("bob.github.io", DomainExtractor.extract("bob.github.io"))
+    }
 }
