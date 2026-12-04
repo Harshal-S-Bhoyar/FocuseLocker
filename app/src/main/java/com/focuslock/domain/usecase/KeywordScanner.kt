@@ -7,17 +7,29 @@ import javax.inject.Singleton
 
 /**
  * Singleton keyword scanner backed by Aho-Corasick.
- * Call [rebuild] when keywords change → atomically swaps the automaton.
+ * Call [rebuild] when keywords change → atomically swaps an immutable snapshot.
  * Call [scan] from SmartScanUseCase → O(n) single-pass matching.
  */
 @Singleton
 class KeywordScanner @Inject constructor(
     private val synonymRepository: SynonymRepository
 ) {
-    private val automatonRef = AtomicReference<AhoCorasick?>(null)
-    private val keywordMapRef = AtomicReference<Map<String, String>>(emptyMap())
+    private data class ScannerSnapshot(
+        val automaton: AhoCorasick,
+        val termToKeyword: Map<String, String>,
+        val normalizedKeywords: List<String>,
+        val version: Long
+    )
 
-    // Loaded once from SynonymRepository
+    private val snapshotRef = AtomicReference<ScannerSnapshot?>(null)
+
+    fun isReady(): Boolean = snapshotRef.get() != null
+
+    fun policyVersion(): Long = snapshotRef.get()?.version ?: 0L
+
+    fun currentNormalizedKeywords(): List<String> =
+        snapshotRef.get()?.normalizedKeywords ?: emptyList()
+
     private val synonymsMap: Map<String, List<String>> by lazy {
         try {
             synonymRepository.getSynonyms()
@@ -28,16 +40,49 @@ class KeywordScanner @Inject constructor(
     }
 
     /**
-     * Rebuild the automaton with new keywords. Thread-safe via AtomicReference swap.
-     * Maps each synonym/expansion back to its parent keyword for match reporting.
+     * Rebuild the automaton with new keywords. Serialized so concurrent rebuilds
+     * cannot overwrite a newer policy snapshot out of order.
      */
+    @Synchronized
     fun rebuild(keywords: List<String>) {
+        val normalizedKeywords = normalizeKeywords(keywords)
+        val nextVersion = (snapshotRef.get()?.version ?: 0L) + 1L
+        snapshotRef.set(buildSnapshot(keywords, normalizedKeywords, nextVersion))
+    }
+
+    /**
+     * Initialize or rebuild only when not ready or when normalized keywords changed.
+     * Returns the resulting policy version without bumping it on no-op calls.
+     */
+    @Synchronized
+    fun ensureBuilt(keywords: List<String>): Long {
+        val normalizedKeywords = normalizeKeywords(keywords)
+        val current = snapshotRef.get()
+        if (current != null && current.normalizedKeywords == normalizedKeywords) {
+            return current.version
+        }
+        val nextVersion = (current?.version ?: 0L) + 1L
+        snapshotRef.set(buildSnapshot(keywords, normalizedKeywords, nextVersion))
+        return nextVersion
+    }
+
+    private fun normalizeKeywords(keywords: List<String>): List<String> =
+        keywords.map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .sorted()
+
+    private fun buildSnapshot(
+        keywords: List<String>,
+        normalizedKeywords: List<String>,
+        version: Long
+    ): ScannerSnapshot {
         val builder = AhoCorasick.Builder()
         val termToKeyword = mutableMapOf<String, String>()
 
-        for (keyword in keywords) {
-            val kw = keyword.lowercase()
+        for (kw in normalizedKeywords) {
             val normalized = NormalizedMatcher.normalize(kw)
+            if (normalized.isEmpty()) continue
             // ponytail: only >=5 into AC automaton so short words don't shadow long words
             if (normalized.length >= 5) {
                 builder.addPattern(normalized)
@@ -47,6 +92,7 @@ class KeywordScanner @Inject constructor(
             val synonyms = synonymsMap[kw] ?: emptyList()
             for (syn in synonyms) {
                 val normalizedSyn = NormalizedMatcher.normalize(syn)
+                if (normalizedSyn.isEmpty()) continue
                 if (normalizedSyn.length >= 5) {
                     builder.addPattern(normalizedSyn)
                 }
@@ -54,34 +100,35 @@ class KeywordScanner @Inject constructor(
             }
         }
 
-        automatonRef.set(builder.build())
-        keywordMapRef.set(termToKeyword)
+        return ScannerSnapshot(
+            automaton = builder.build(),
+            termToKeyword = termToKeyword.toMap(),
+            normalizedKeywords = normalizedKeywords,
+            version = version
+        )
     }
 
     /**
      * Scan signals map for any keyword match. Returns (parentKeyword, signalName) or null.
-     * Uses Aho-Corasick O(n) single-pass for long keywords (≥5 chars).
-     * Short keywords (≤4 chars) still use NormalizedMatcher.matches() for word-boundary
-     * safety — prevents "ass" matching inside "class" or "assassin".
+     * Uses Aho-Corasick O(n) single-pass for long keywords (≥5 chars) and
+     * NormalizedMatcher.matches() word-boundary checks for short keywords (≤4 chars).
      */
     fun scan(signals: Map<String, String>): Pair<String, String>? {
-        val automaton = automatonRef.get() ?: return null
-        val termMap = keywordMapRef.get()
+        val snapshot = snapshotRef.get() ?: return null
 
         for ((signalName, signalValue) in signals) {
             val normalizedContent = NormalizedMatcher.normalize(signalValue)
 
-            // Phase 1: Aho-Corasick pass for long patterns (≥5 chars, substring match)
-            val match = automaton.searchFirst(normalizedContent)
+            val match = snapshot.automaton.searchFirst(normalizedContent)
             if (match != null && match.keyword.length >= 5) {
-                val parentKeyword = termMap[match.keyword] ?: match.keyword
+                val parentKeyword = snapshot.termToKeyword[match.keyword] ?: match.keyword
                 return Pair(parentKeyword, signalName)
             }
 
-            // Phase 2: Word-boundary check for short patterns (≤4 chars)
-            // AC can't enforce \b boundaries, so we fall back to NormalizedMatcher
-            for ((term, parentKw) in termMap) {
-                if (term.length <= 4 && NormalizedMatcher.matches(term, signalValue)) {
+            for ((term, parentKw) in snapshot.termToKeyword) {
+                if (term.length <= 4 && term.isNotEmpty() &&
+                    Regex("""\b${Regex.escape(term)}\b""").containsMatchIn(normalizedContent)
+                ) {
                     return Pair(parentKw, signalName)
                 }
             }

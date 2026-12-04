@@ -19,10 +19,24 @@ object NormalizedMatcher {
     fun matches(keyword: String, content: String): Boolean {
         val nk = normalize(keyword)
         val nc = normalize(content)
+        if (nk.isEmpty()) return false
         return if (nk.length <= 4) {
             Regex("""\b${Regex.escape(nk)}\b""").containsMatchIn(nc)
         } else {
             nc.contains(nk)
         }
+    }
+
+    fun matchesHostLabels(keyword: String, host: String): Boolean {
+        val nk = normalize(keyword)
+        if (nk.isEmpty()) return false
+        val labels = host.trimEnd('.').lowercase().split('.').filter { it.isNotBlank() }
+        if (nk.length <= 4) {
+            return labels
+                .flatMap { it.split('-', '_') }
+                .filter { it.isNotBlank() }
+                .any { token -> matches(nk, token) }
+        }
+        return matches(nk, host) || labels.any { label -> matches(nk, label) }
     }
 }
