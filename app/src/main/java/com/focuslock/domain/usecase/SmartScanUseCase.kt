@@ -1,11 +1,17 @@
 package com.focuslock.domain.usecase
 
+import com.focuslock.data.repository.BlockingRepository
 import com.focuslock.domain.model.FetchOutcome
 import com.focuslock.domain.model.SmartScanResult
 import com.focuslock.domain.repository.PageSignalFetcher
-import com.focuslock.data.repository.BlockingRepository
 import com.focuslock.domain.util.SimpleLruCache
+import com.focuslock.domain.vpn.DnsPolicyEvaluator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import timber.log.Timber
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.coroutineContext
@@ -16,128 +22,199 @@ class SmartScanUseCase @Inject constructor(
     private val blockingRepository: BlockingRepository,
     private val keywordScanner: KeywordScanner
 ) {
-
-    // Domains that are inherently search infrastructure — meta-fetch provides no signal.
-    // SmartScan is skipped for these. Keyword blocking (CheckUrlForBlockedContentUseCase)
-    // still applies to the full URL path (e.g. google.com/search?q=casino).
-    private val SEARCH_ENGINE_DOMAINS = setOf(
-        "google.com", "bing.com", "duckduckgo.com", "yahoo.com",
-        "yandex.com", "baidu.com", "ecosia.org", "startpage.com",
-        "search.brave.com", "qwant.com", "mojeek.com", "swisscows.com",
-        "you.com", "perplexity.ai"
+    private data class CacheKey(
+        val domain: String,
+        val categories: List<String>,
+        val keywords: List<String>
     )
 
-    // In-memory cache to prevent excessive DB queries during rapid navigation (Battery Optimization)
     private data class CacheEntry(val result: SmartScanResult, val timestamp: Long)
-    private val memoryCache = SimpleLruCache<String, CacheEntry>(50)
 
-    private fun getCachedEntry(key: String): CacheEntry? = memoryCache.get(key)
+    private enum class PersistOutcome { PERSISTED, POLICY_CHANGED, FAILED }
 
-    private fun putCache(key: String, value: CacheEntry) { memoryCache.put(key, value) }
+    private val memoryCache = SimpleLruCache<CacheKey, CacheEntry>(512)
+    private val policyEpoch = AtomicLong(0L)
+    private val policyMutex = Mutex()
 
-    private fun removeCache(key: String) { memoryCache.remove(key) }
-
-    private val CACHE_TTL_MS = 15 * 60 * 1000L  // 15 minutes
-
-    // ponytail: clear in-memory LRU on session state changes
-    fun clearCache() {
-        memoryCache.clear()
-    }
-
-    // ponytail: key memory cache by domain + canonical categories to prevent cross-category reuse
-    private fun buildCacheKey(domain: String, categories: List<String>): String {
-        val canonical = categories.filter { it.isNotBlank() }.sorted().joinToString(",")
-        return "$domain|$canonical"
-    }
-
-    /**
-     * Scans the given URL's meta description for blocked keywords.
-     * Returns SmartScanResult with rich match data.
-     */
-    suspend operator fun invoke(
-        urlStr: String, 
-        activeKeywords: List<String>,
-        activeCategories: List<String> = emptyList()
-    ): SmartScanResult {
-        if (activeKeywords.isEmpty()) return SmartScanResult.Clean
-
-        val domain = DomainExtractor.extract(urlStr) ?: return SmartScanResult.Clean
-
-        // Skip SmartScan for search engines — they are JS-rendered and unfetchable.
-        // Keyword matching on the URL path still applies via CheckUrlForBlockedContentUseCase.
-        if (SEARCH_ENGINE_DOMAINS.any { domain == it || domain.endsWith(".$it") }) {
-            return SmartScanResult.Clean
+    suspend fun clearCache() {
+        policyMutex.withLock {
+            policyEpoch.incrementAndGet()
+            memoryCache.clear()
         }
+    }
 
-        val memCacheKey = buildCacheKey(domain, activeCategories)
+    private fun canonicalizeTerms(terms: List<String>, lowercase: Boolean): List<String> =
+        terms.map { if (lowercase) it.trim().lowercase() else it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .sorted()
 
-        // Check in-memory cache first
-        getCachedEntry(memCacheKey)?.let { entry ->
+    private fun buildCacheKey(domain: String, categories: List<String>, canonicalKeywords: List<String>): CacheKey =
+        CacheKey(domain, canonicalizeTerms(categories, lowercase = false), canonicalKeywords)
+
+    suspend operator fun invoke(
+        urlStr: String,
+        activeKeywords: List<String>,
+        activeCategories: List<String> = emptyList(),
+        persistCleanCache: Boolean = true,
+        shouldCommit: () -> Boolean = { true }
+    ): SmartScanResult {
+        val keywordSnapshot = activeKeywords.filter { it.isNotBlank() }.toList()
+        if (keywordSnapshot.isEmpty()) return SmartScanResult.Clean
+        val canonicalKeywords = canonicalizeTerms(keywordSnapshot, lowercase = true)
+        val categoriesSnapshot = activeCategories.toList()
+
+        val domain = DomainExtractor.extract(urlStr) ?: return SmartScanResult.FetchFailed("invalid_url")
+        if (DnsPolicyEvaluator.isSearchEngineHost(domain)) return SmartScanResult.Clean
+
+        val memCacheKey = buildCacheKey(domain, categoriesSnapshot, canonicalKeywords)
+        val scanEpoch = policyEpoch.get()
+
+        memoryCache.get(memCacheKey)?.let { entry ->
             if (System.currentTimeMillis() - entry.timestamp < CACHE_TTL_MS) {
                 return entry.result
-            } else {
-                removeCache(memCacheKey)
             }
+            memoryCache.remove(memCacheKey)
         }
 
         val cachedStatus = try {
-            blockingRepository.getCachedDomainStatus(domain, activeCategories)
+            blockingRepository.getCachedDomainStatus(domain, categoriesSnapshot)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            timber.log.Timber.e(e, "Database error retrieving domain status")
+            Timber.e(e, "Database error retrieving domain status")
             return SmartScanResult.FetchFailed("db_error")
         }
-        
+
         when (cachedStatus) {
             "PERMANENT" -> {
                 val result = SmartScanResult.Blocked("cache", "domain_cache")
-                putCache(memCacheKey, CacheEntry(result, System.currentTimeMillis()))
+                if (policyEpoch.get() == scanEpoch) {
+                    memoryCache.put(memCacheKey, CacheEntry(result, System.currentTimeMillis()))
+                }
                 return result
             }
             "CLEAN_CACHE" -> {
-                val result = SmartScanResult.Clean
-                putCache(memCacheKey, CacheEntry(result, System.currentTimeMillis()))
-                return result
+                if (persistCleanCache) {
+                    if (policyEpoch.get() == scanEpoch) {
+                        memoryCache.put(memCacheKey, CacheEntry(SmartScanResult.Clean, System.currentTimeMillis()))
+                    }
+                    return SmartScanResult.Clean
+                }
             }
+        }
+
+        val scannerVersionAtStart = policyMutex.withLock {
+            if (policyEpoch.get() != scanEpoch || !shouldCommit()) {
+                return SmartScanResult.FetchFailed("policy_changed")
+            }
+            keywordScanner.ensureBuilt(keywordSnapshot)
+        }
+
+        fun isPolicyStale(): Boolean {
+            if (policyEpoch.get() != scanEpoch) return true
+            if (keywordScanner.policyVersion() != scannerVersionAtStart) return true
+            val currentScannerKeywords = keywordScanner.currentNormalizedKeywords()
+            return keywordScanner.policyVersion() > 0L && currentScannerKeywords != canonicalKeywords
         }
 
         val outcome = fetcher.fetchPageSignals(urlStr)
         coroutineContext.ensureActive()
 
-        when (outcome) {
-            is FetchOutcome.FetchTimeout, is FetchOutcome.FetchEmpty -> {
-                // FAIL-OPEN: No content evidence available — do NOT block.
-                // Cache briefly to prevent log spam and rapid retries.
+        if (isPolicyStale()) return SmartScanResult.FetchFailed("policy_changed")
+
+        return when (outcome) {
+            is FetchOutcome.FetchTimeout -> {
+                SmartScanResult.FetchFailed("fetch_incomplete")
+            }
+            is FetchOutcome.FetchEmpty -> {
                 val result = SmartScanResult.FetchFailed("fetch_incomplete")
-                putCache(memCacheKey, CacheEntry(result, System.currentTimeMillis()))
-                return result
+                if (!isPolicyStale() && shouldCommit()) {
+                    memoryCache.put(memCacheKey, CacheEntry(result, System.currentTimeMillis()))
+                }
+                result
             }
             is FetchOutcome.FetchError -> {
-                // Network error (e.g. ISP Connection Reset on blocked SNI) — allow, but cache briefly
-                // to prevent log spam and battery drain from rapid-fire retries.
-                val result = SmartScanResult.FetchFailed(outcome.reason)
-                putCache(memCacheKey, CacheEntry(result, System.currentTimeMillis()))
-                return result
+                SmartScanResult.FetchFailed(outcome.reason)
             }
             is FetchOutcome.Success -> {
-                val signals = outcome.signals
-                val match = keywordScanner.scan(signals)
+                val match = keywordScanner.scan(outcome.signals)
+                if (isPolicyStale() || !shouldCommit()) {
+                    return SmartScanResult.FetchFailed("policy_changed")
+                }
 
                 if (match != null) {
                     val (kw, signalName) = match
-                    blockingRepository.addAutoBlockedDomain(domain, kw, "PERMANENT", null)
                     val result = SmartScanResult.Blocked(kw, signalName)
-                    putCache(memCacheKey, CacheEntry(result, System.currentTimeMillis()))
-                    return result
+                    when (persistAutoBlockSafely(
+                        domain = domain,
+                        keyword = kw,
+                        status = "PERMANENT",
+                        expiresAt = null,
+                        canCommit = { !isPolicyStale() && shouldCommit() },
+                        onCommitted = {
+                            memoryCache.put(memCacheKey, CacheEntry(result, System.currentTimeMillis()))
+                        }
+                    )) {
+                        PersistOutcome.PERSISTED -> result
+                        PersistOutcome.POLICY_CHANGED -> SmartScanResult.FetchFailed("policy_changed")
+                        PersistOutcome.FAILED -> SmartScanResult.FetchFailed("db_error")
+                    }
+                } else {
+                    if (persistCleanCache) {
+                        val expiresAt = System.currentTimeMillis() + CLEAN_CACHE_TTL_MS
+                        val cleanOutcome = persistAutoBlockSafely(
+                            domain = domain,
+                            keyword = "",
+                            status = "CLEAN_CACHE",
+                            expiresAt = expiresAt,
+                            canCommit = { !isPolicyStale() && shouldCommit() },
+                            onCommitted = {
+                                memoryCache.put(memCacheKey, CacheEntry(SmartScanResult.Clean, System.currentTimeMillis()))
+                            }
+                        )
+                        if (cleanOutcome == PersistOutcome.POLICY_CHANGED) {
+                            return SmartScanResult.FetchFailed("policy_changed")
+                        }
+                    } else {
+                        policyMutex.withLock {
+                            if (isPolicyStale() || !shouldCommit()) {
+                                return SmartScanResult.FetchFailed("policy_changed")
+                            }
+                            memoryCache.put(memCacheKey, CacheEntry(SmartScanResult.Clean, System.currentTimeMillis()))
+                        }
+                    }
+                    SmartScanResult.Clean
                 }
-
-                val expiresAt = System.currentTimeMillis() + 24 * 60 * 60 * 1000L // 24 hours
-                blockingRepository.addAutoBlockedDomain(domain, "", "CLEAN_CACHE", expiresAt)
-                val result = SmartScanResult.Clean
-                putCache(memCacheKey, CacheEntry(result, System.currentTimeMillis()))
-                return result
             }
         }
     }
 
+    private suspend fun persistAutoBlockSafely(
+        domain: String,
+        keyword: String,
+        status: String,
+        expiresAt: Long?,
+        canCommit: () -> Boolean,
+        onCommitted: () -> Unit
+    ): PersistOutcome = policyMutex.withLock {
+        if (!canCommit()) return@withLock PersistOutcome.POLICY_CHANGED
+        try {
+            blockingRepository.addAutoBlockedDomain(domain, keyword, status, expiresAt)
+            if (canCommit()) {
+                onCommitted()
+            }
+            PersistOutcome.PERSISTED
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.e(e, "Failed to persist domain status ($status) for $domain")
+            PersistOutcome.FAILED
+        }
+    }
 
+    companion object {
+        private const val CACHE_TTL_MS = 15 * 60 * 1000L
+        private const val CLEAN_CACHE_TTL_MS = 24 * 60 * 60 * 1000L
+    }
 }
