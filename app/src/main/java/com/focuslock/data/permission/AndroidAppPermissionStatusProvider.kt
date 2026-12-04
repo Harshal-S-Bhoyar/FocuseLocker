@@ -14,7 +14,7 @@ class AndroidAppPermissionStatusProvider @Inject constructor(
 ) : AppPermissionStatusProvider {
 
     override fun getStatus(): AppPermissionStatus = AppPermissionStatus(
-        accessibilityGranted = PermissionChecker.isAccessibilityServiceEnabled(context),
+        usageStatsGranted = PermissionChecker.isUsageAccessGranted(context),
         deviceAdminGranted = PermissionChecker.isDeviceAdminEnabled(context),
         overlayGranted = PermissionChecker.isOverlayPermissionGranted(context),
         batteryOptimizationIgnored = PermissionChecker.isBatteryOptimizationIgnored(context),
