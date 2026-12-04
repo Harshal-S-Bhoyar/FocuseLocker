@@ -1,6 +1,7 @@
 package com.focuslock.domain.usecase
 
 import com.focuslock.data.repository.AppSettingsRepository
+import com.focuslock.data.repository.ScheduleRepository
 import com.focuslock.data.repository.SessionRepository
 import com.focuslock.data.repository.TrustedContactRepository
 import io.mockk.coEvery
@@ -18,13 +19,16 @@ class CheckOnboardingStatusUseCaseTest {
     private val appSettingsRepository: AppSettingsRepository = mockk()
     private val trustedContactRepository: TrustedContactRepository = mockk()
     private val sessionRepository: SessionRepository = mockk()
+    private val scheduleRepository: ScheduleRepository = mockk()
 
     @Before
     fun setUp() {
+        coEvery { scheduleRepository.isScheduleEnabledSync() } returns false
         useCase = CheckOnboardingStatusUseCase(
             appSettingsRepository,
             trustedContactRepository,
-            sessionRepository
+            sessionRepository,
+            scheduleRepository
         )
     }
 

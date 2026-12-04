@@ -134,6 +134,16 @@ class ActivateSessionUseCaseTest {
     }
 
     @Test
+    fun `invoke fails when required protection permissions are missing`() = runTest {
+        every { runtimeController.ensureRequiredProtectionReady() } throws IllegalStateException("missing vpn")
+
+        val result = useCase(1 * 60 * 1000L)
+
+        assertTrue(result is ActivationResult.Failed)
+        coVerify(exactly = 0) { sessionRepository.startSessionIfNoneActive(any(), any(), any()) }
+    }
+
+    @Test
     fun `invoke persists selected app keys and clears selection`() = runTest {
         coEvery { sessionRepository.getActiveSessionSync() } returns null
         coEvery { sessionRepository.startSessionIfNoneActive(any(), any(), any()) } returns 7L
