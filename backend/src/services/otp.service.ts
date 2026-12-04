@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import bcrypt from "bcrypt";
-import { otpStore, OtpEntry } from "../store/otp.store";
+import { getOtpStore, OtpEntry, OtpStorage } from "../store/otp.store";
 import { config } from "../config/unifiedConfig";
 
 export type OtpType = "CONTACT_VERIFY" | "SESSION_UNLOCK";
@@ -8,9 +8,11 @@ export type OtpType = "CONTACT_VERIFY" | "SESSION_UNLOCK";
 export class OtpService {
   private readonly saltRounds = 10;
 
+  constructor(private readonly storeProvider: () => OtpStorage = getOtpStore) {}
+
   async generateAndStore(email: string, type: OtpType): Promise<string> {
-    // Generate secure 6-digit OTP
-    const plainOtp = crypto.randomInt(100000, 999999).toString();
+    // Generate secure 6-digit OTP (upper bound is exclusive in randomInt)
+    const plainOtp = crypto.randomInt(100000, 1000000).toString();
     
     // Hash OTP using bcrypt
     const otpHash = await bcrypt.hash(plainOtp, this.saltRounds);
@@ -25,7 +27,7 @@ export class OtpService {
       attempts: 0,
     };
 
-    otpStore.set(email, entry);
+    await this.storeProvider().set(email, entry);
 
     // Return the plain OTP so it can be sent via SMS
     return plainOtp;
@@ -36,42 +38,12 @@ export class OtpService {
     plainOtp: string,
     expectedType: OtpType
   ): Promise<{ valid: boolean; reason?: string }> {
-    const entry = otpStore.get(email);
-
-    if (!entry) {
-      return { valid: false, reason: "not_found" };
-    }
-
-    if (entry.type !== expectedType) {
-      return { valid: false, reason: "invalid" };
-    }
-
-    if (Date.now() > entry.expiresAt) {
-      otpStore.delete(email);
-      return { valid: false, reason: "expired" };
-    }
-
-    const attempts = otpStore.incrementAttempts(email);
-    if (attempts > config.otp.maxAttempts) {
-      otpStore.delete(email);
-      return { valid: false, reason: "max_attempts" };
-    }
-
-    const isValid = await bcrypt.compare(plainOtp, entry.otpHash);
-    
-    if (isValid) {
-      // Delete entry after successful verification
-      otpStore.delete(email);
-      return { valid: true };
-    }
-
-    if (attempts === config.otp.maxAttempts) {
-      // Reached max attempts on this check, delete it immediately
-      otpStore.delete(email);
-      return { valid: false, reason: "max_attempts" };
-    }
-
-    return { valid: false, reason: "invalid" };
+    return this.storeProvider().consume(
+      email,
+      expectedType,
+      config.otp.maxAttempts,
+      (otpHash) => bcrypt.compare(plainOtp, otpHash)
+    );
   }
 }
 
