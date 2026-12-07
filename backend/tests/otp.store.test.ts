@@ -81,4 +81,30 @@ describe("OtpStore", () => {
     store.destroy();
     expect(store.get("timer@example.com")).toBeDefined();
   });
+
+  it("should reject stale consume without modifying a replacement challenge", async () => {
+    const email = "race@example.com";
+    const replacement = {
+      otpHash: "new-hash",
+      expiresAt: Date.now() + 10000,
+      type: "CONTACT_VERIFY" as const,
+      attempts: 0,
+    };
+    for (const verified of [false, true]) {
+      store.set(email, {
+        otpHash: "old-hash",
+        expiresAt: Date.now() + 10000,
+        type: "CONTACT_VERIFY",
+        attempts: 0,
+      });
+
+      const result = await store.consume(email, "CONTACT_VERIFY", 3, async () => {
+        store.set(email, replacement);
+        return verified;
+      });
+
+      expect(result).toEqual({ valid: false, reason: "invalid" });
+      expect(store.get(email, "CONTACT_VERIFY")).toEqual(replacement);
+    }
+  });
 });
