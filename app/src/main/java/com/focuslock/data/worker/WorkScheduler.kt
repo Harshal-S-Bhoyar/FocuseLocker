@@ -7,7 +7,6 @@ import androidx.work.*
 import com.focuslock.data.local.entity.ScheduleWindowEntity
 import com.focuslock.data.repository.ScheduleRepository
 import com.focuslock.domain.repository.BackgroundSyncScheduler
-import kotlinx.coroutines.CancellationException
 import com.focuslock.worker.CooldownTimerWorker
 import com.focuslock.worker.EmergencyBypassWorker
 import com.focuslock.worker.ListSyncWorker
@@ -107,12 +106,7 @@ class WorkScheduler @Inject constructor(
         now: LocalDateTime = LocalDateTime.now(),
         windows: List<ScheduleWindowEntity>? = null
     ): Boolean {
-        val resolvedWindows = windows ?: runCatching { scheduleRepository.getWindowsSync() }
-            .getOrElse {
-                if (it is CancellationException) throw it
-                Timber.e(it, "WorkScheduler: reading windows for the alarm failed")
-                return false
-            }
+        val resolvedWindows = windows ?: scheduleRepository.getWindowsSync()
         return scheduleAlarmScheduler.scheduleNext(resolvedWindows, now)
     }
 

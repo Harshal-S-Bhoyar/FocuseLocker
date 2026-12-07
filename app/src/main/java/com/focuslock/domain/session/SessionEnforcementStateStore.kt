@@ -36,6 +36,7 @@ interface SessionEnforcementStateStore {
 
     // Monotonic session expiry anchor prevents wall-clock tampering from ending sessions early.
     fun anchorMonotonicDeadline(durationMillis: Long, nowElapsedMs: Long, bootCount: Int) {}
+    fun refreshMonotonicDeadline(durationMillis: Long, nowElapsedMs: Long, bootCount: Int) {}
     fun getEffectiveRemainingMillis(
         expiresAtWallMs: Long,
         nowWallMs: Long,

@@ -138,4 +138,34 @@ class PermissionRepairActivityTest {
 
         io.mockk.verify(exactly = 1) { activity.startActivity(any()) }
     }
+
+    @Test
+    fun `finishRepairCleanly restarts active watchdog and vpn services when session is active`() {
+        every { PermissionChecker.isOverlayPermissionGranted(any()) } returns true
+        every { PermissionChecker.isUsageAccessGranted(any()) } returns true
+        every { PermissionChecker.isDeviceAdminEnabled(any()) } returns true
+        every { PermissionChecker.isVpnPermissionGranted(any()) } returns true
+
+        val stateStore = io.mockk.mockk<com.focuslock.domain.session.SessionEnforcementStateStore>(relaxed = true)
+        every { stateStore.isSessionActive() } returns true
+        val entryPoint = io.mockk.mockk<com.focuslock.di.BlockingServiceEntryPoint>()
+        every { entryPoint.sessionEnforcementStateStore() } returns stateStore
+
+        io.mockk.mockkStatic(dagger.hilt.android.EntryPointAccessors::class)
+        every {
+            dagger.hilt.android.EntryPointAccessors.fromApplication(
+                any(),
+                com.focuslock.di.BlockingServiceEntryPoint::class.java
+            )
+        } returns entryPoint
+
+        mockkObject(com.focuslock.data.session.SessionRuntimeController.Companion)
+        io.mockk.justRun { com.focuslock.data.session.SessionRuntimeController.retryActiveServicesIfNeeded(any()) }
+
+        Robolectric.buildActivity(PermissionRepairActivity::class.java).setup()
+
+        io.mockk.verify(exactly = 1) {
+            com.focuslock.data.session.SessionRuntimeController.retryActiveServicesIfNeeded(any())
+        }
+    }
 }

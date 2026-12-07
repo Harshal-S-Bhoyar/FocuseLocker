@@ -239,13 +239,7 @@ class PermissionEnforcementService : Service(), LifecycleOwner, ViewModelStoreOw
                     PermissionEnforcementScreen(
                         showAutostartOption = OemAutostartHelper.getAutostartIntentsList(this@PermissionEnforcementService).isNotEmpty(),
                         onRepairPermissions = { openPermissionRepair() },
-                        onEnableAutostart = {
-                            val nowMs = System.currentTimeMillis()
-                            gracePeriodEndTime = nowMs + ForegroundPolicyEvaluator.REPAIR_GRACE_CEILING_MS
-                            currentStateStore()?.grantRepairGrace(ForegroundPolicyEvaluator.REPAIR_GRACE_CEILING_MS, nowMs)
-                            OemAutostartHelper.openAutostartSettings(this@PermissionEnforcementService)
-                            hideOverlay()
-                        }
+                        onEnableAutostart = { onEnableAutostart() }
                     )
                 }
             }
@@ -310,6 +304,24 @@ class PermissionEnforcementService : Service(), LifecycleOwner, ViewModelStoreOw
             storeRef?.setRepairGraceUntilMs(prevStoreGrace)
             showOverlay()
             Timber.tag(TAG).e(e, "Failed to open PermissionRepairActivity")
+        }
+    }
+
+    @VisibleForTesting
+    internal fun onEnableAutostart() {
+        val storeRef = currentStateStore()
+        val prevLocalGrace = gracePeriodEndTime
+        val prevStoreGrace = storeRef?.getRepairGraceUntilMs() ?: 0L
+        val nowMs = System.currentTimeMillis()
+        gracePeriodEndTime = nowMs + ForegroundPolicyEvaluator.REPAIR_GRACE_CEILING_MS
+        storeRef?.grantRepairGrace(ForegroundPolicyEvaluator.REPAIR_GRACE_CEILING_MS, nowMs)
+        // Hide overlay only if settings actually launched; keep BAL exemption during startActivity.
+        if (OemAutostartHelper.openAutostartSettings(this)) {
+            hideOverlay()
+        } else {
+            gracePeriodEndTime = prevLocalGrace
+            storeRef?.setRepairGraceUntilMs(prevStoreGrace)
+            Timber.tag(TAG).e("Failed to open autostart settings")
         }
     }
 

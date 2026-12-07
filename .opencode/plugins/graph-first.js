@@ -18,7 +18,7 @@
 // Still slips: aliases, shell functions, and exotic nesting past depth 3.
 // Upgrade path: shell lexer if abuse shows up in practice.
 import { existsSync } from "node:fs"
-import { join } from "node:path"
+import { isAbsolute, join, relative, resolve } from "node:path"
 
 const SEARCH_NAMES = "(grep|rg|ag|ack|ripgrep|findstr|select-string|sls)"
 const PATH_PREFIX = "(?:[A-Za-z]:)?(?:[^\\s]*[\\\\/])?"
@@ -34,8 +34,8 @@ const ENV_ASSIGN = /^(?:[A-Za-z_][A-Za-z0-9_]*=[^\s]*\s+)+/
 const NESTED_BIN = /^(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd)(?:\.exe)?\b/i
 const NESTED_FLAG = /(?:^|\s)(?:-c|-command|--command|\/c)\s+([\s\S]+)$/i
 const XARGS = /^xargs\b([\s\S]*)$/i
-const OVERRIDE = /\bGRAPH_OVERRIDE=1\b/
-const GRAPH_PATH = /graphify-out[\\/]/i
+const PS_OVERRIDE = /^\$env:GRAPH_OVERRIDE\s*=\s*(?:1|'1'|"1")\s*$/i
+const BASH_OVERRIDE_ASSIGN = /^GRAPH_OVERRIDE=(?:1|'1'|"1")$/
 
 const BLOCK_MESSAGE = [
   "Graph-first rule: content and filename search are blocked in this repo.",
@@ -104,9 +104,18 @@ function isSearchText(text, depth = 0) {
   return splitSegments(text).some((segment) => isSearchSegment(segment, depth))
 }
 
+function stripCommandPrefixes(segment) {
+  let head = segment.trim()
+  for (;;) {
+    const next = head.replace(ENV_ASSIGN, "").replace(SHELL_PREFIX, "").trim()
+    if (next === head) return head
+    head = next
+  }
+}
+
 function isSearchSegment(segment, depth = 0) {
   if (depth > 3) return false
-  const head = segment.trim().replace(ENV_ASSIGN, "").replace(SHELL_PREFIX, "").trim()
+  const head = stripCommandPrefixes(segment)
   if (!head) return false
   if (RTK_SEARCH.test(head)) return true
   if (FIND_COMMAND.test(head)) return true
@@ -130,8 +139,12 @@ export function isSearchCommand(command) {
   return isSearchText(trimmed)
 }
 
-export function isGraphPath(value) {
-  return typeof value === "string" && GRAPH_PATH.test(value)
+export function isGraphPath(value, directory = process.cwd(), baseDir = directory) {
+  if (typeof value !== "string" || !value.trim()) return false
+  const graphRoot = resolve(directory, "graphify-out")
+  const target = resolve(baseDir, value.trim())
+  const rel = relative(graphRoot, target)
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
 }
 
 function graphAvailable(directory) {
@@ -139,30 +152,199 @@ function graphAvailable(directory) {
   return existsSync(join(directory, "graphify-out", "graph.json"))
 }
 
-function shouldBlockSearchCommand(command) {
-  if (OVERRIDE.test(command)) return false
-  return splitSegments(command).some((segment) => {
-    if (!isSearchSegment(segment)) return false
-    // A search that targets graph data is allowed; merely mentioning
-    // graphify-out in another segment must not whitelist the whole command.
-    return !isGraphPath(segment)
-  })
+function hasSegmentOverride(segment) {
+  let rest = segment.trim()
+  if (PS_OVERRIDE.test(rest)) return true
+  for (;;) {
+    if (!rest) return false
+    const envMatch = /^([A-Za-z_][A-Za-z0-9_]*=[^\s]*)\s+/.exec(rest)
+    if (envMatch) {
+      if (BASH_OVERRIDE_ASSIGN.test(envMatch[1])) return true
+      rest = rest.slice(envMatch[0].length).trimStart()
+      continue
+    }
+    const prefixMatch = SHELL_PREFIX.exec(rest)
+    if (prefixMatch) {
+      rest = rest.slice(prefixMatch[0].length).trimStart()
+      continue
+    }
+    return false
+  }
 }
 
-function shouldBlockGrepTool(input) {
-  const path = input?.path
-  if (isGraphPath(path)) return false
-  return true
+function hasExplicitOverride(command) {
+  return splitSegments(command).some(hasSegmentOverride)
+}
+
+function tokenizeArgs(text) {
+  const tokens = []
+  let current = ""
+  let quote = ""
+  let hasToken = false
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    if (quote) {
+      if (ch === quote) quote = ""
+      else current += ch
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      hasToken = true
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current)
+        current = ""
+        hasToken = false
+      }
+      continue
+    }
+    current += ch
+    hasToken = true
+  }
+  if (hasToken) tokens.push(current)
+  return tokens
+}
+
+const VALUE_FLAGS = new Set([
+  "-e", "--regexp", "-f", "--file", "-m", "--max-count",
+  "-A", "--after-context", "-B", "--before-context", "-C", "--context",
+  "-g", "--glob", "-t", "--type", "--type-not",
+  "--include", "--exclude", "--exclude-dir", "-d", "--directories", "--devices",
+  "-pattern", "-context", "-encoding",
+])
+const PATTERN_FLAGS = new Set(["-e", "--regexp", "-f", "--file", "-pattern"])
+
+function gitEffectiveDir(gitPrefix, directory) {
+  let effective = directory
+  const tokens = tokenizeArgs(gitPrefix)
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    if (tokens[i] === "-C") effective = resolve(effective, tokens[++i])
+  }
+  return effective
+}
+
+function extractSearchTargets(head, directory = process.cwd()) {
+  const normalized = RTK_SEARCH.test(head) ? head.replace(/^rtk\s+/i, "") : head
+  if (FIND_COMMAND.test(normalized)) {
+    const tokens = tokenizeArgs(normalized).slice(1)
+    const targets = []
+    for (const tok of tokens) {
+      if (targets.length === 0 && (tok === "-H" || tok === "-L" || tok === "-P")) continue
+      if (tok.startsWith("-") || tok === "(" || tok === "!") break
+      targets.push(tok)
+    }
+    return { targets, baseDir: directory }
+  }
+
+  let rest = normalized
+  let baseDir = directory
+  const gitMatch = GIT_GREP.exec(normalized)
+  if (gitMatch) {
+    rest = normalized.slice(gitMatch[0].length)
+    baseDir = gitEffectiveDir(gitMatch[0], directory)
+  } else {
+    const cmdMatch = SEARCH_COMMANDS.exec(normalized)
+    if (!cmdMatch) return { targets: [], baseDir: directory }
+    rest = normalized.slice(cmdMatch[0].length)
+  }
+
+  const tokens = tokenizeArgs(rest)
+  const targets = []
+  let hasPattern = false
+  let afterDoubleDash = false
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]
+    if (!afterDoubleDash && tok === "--") {
+      afterDoubleDash = true
+      continue
+    }
+    if (!afterDoubleDash && tok.startsWith("-")) {
+      const lower = tok.toLowerCase()
+      if (lower === "-path" && i + 1 < tokens.length) {
+        targets.push(tokens[++i])
+        continue
+      }
+      if (lower.startsWith("--path=")) {
+        targets.push(tok.slice(7))
+        continue
+      }
+      if (lower === "--files") {
+        hasPattern = true
+        continue
+      }
+      if (
+        lower.startsWith("--regexp=") ||
+        lower.startsWith("--file=") ||
+        lower.startsWith("-pattern=") ||
+        /^-[ef].+/.test(tok)
+      ) {
+        hasPattern = true
+        continue
+      }
+      const flagKey = /^-[a-zA-Z]$/.test(tok) ? tok : lower
+      if (VALUE_FLAGS.has(flagKey)) {
+        if (PATTERN_FLAGS.has(flagKey)) hasPattern = true
+        i += 1
+      }
+      continue
+    }
+    if (!hasPattern) hasPattern = true
+    else targets.push(tok)
+  }
+  return { targets, baseDir }
+}
+
+function isBlockedSearchSegment(segment, directory, depth = 0) {
+  if (depth > 3) return false
+  const head = stripCommandPrefixes(segment)
+  if (!head) return false
+
+  const nested = NESTED_BIN.exec(head)
+  if (nested) {
+    const flag = NESTED_FLAG.exec(head.slice(nested[0].length))
+    if (flag) {
+      const innerCommand = stripQuotes(flag[1])
+      if (hasExplicitOverride(innerCommand)) return false
+      return splitSegments(innerCommand).some((inner) =>
+        isBlockedSearchSegment(inner, directory, depth + 1)
+      )
+    }
+  }
+
+  const xargs = XARGS.exec(head)
+  if (xargs) {
+    return splitSegments(stripQuotes(stripXargsFlags(xargs[1]))).some((inner) =>
+      isBlockedSearchSegment(inner, directory, depth + 1)
+    )
+  }
+
+  if (!RTK_SEARCH.test(head) && !FIND_COMMAND.test(head) && !SEARCH_COMMANDS.test(head) && !GIT_GREP.test(head)) {
+    return false
+  }
+  const { targets, baseDir } = extractSearchTargets(head, directory)
+  return targets.length === 0 || !targets.every((target) => isGraphPath(target, directory, baseDir))
+}
+
+function shouldBlockSearchCommand(command, directory) {
+  if (hasExplicitOverride(command)) return false
+  return splitSegments(command).some((segment) => isBlockedSearchSegment(segment, directory))
+}
+
+function shouldBlockGrepTool(input, directory) {
+  return !isGraphPath(input?.path, directory)
 }
 
 function evaluate(tool, input, directory) {
   const name = String(tool ?? "").toLowerCase()
   if (name === "grep") {
-    return shouldBlockGrepTool(input) ? BLOCK_MESSAGE : null
+    return shouldBlockGrepTool(input, directory) ? BLOCK_MESSAGE : null
   }
   if (name === "bash" || name === "shell") {
     const command = typeof input?.command === "string" ? input.command : ""
-    return shouldBlockSearchCommand(command) ? BLOCK_MESSAGE : null
+    return shouldBlockSearchCommand(command, directory) ? BLOCK_MESSAGE : null
   }
   return null
 }

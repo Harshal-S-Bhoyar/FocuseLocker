@@ -36,6 +36,10 @@ fun getSecret(key: String, default: String): String {
 
 val backendPort = 3000
 val defaultBackendUrl = "\"http://127.0.0.1:$backendPort\""
+val defaultReleaseBackendUrl = "\"https://focuslock-backend.railway.app\""
+val releaseBackendUrl = getSecret("RELEASE_BACKEND_URL", "").trim('"').trim().ifEmpty {
+    defaultReleaseBackendUrl.trim('"')
+}
 val defaultNextDnsBaseUrl = "\"\""
 val defaultFallbackDns = "\"\""
 
@@ -98,8 +102,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Can override release-specific backend URL via env var or property if needed
-            buildConfigField("String", "BACKEND_URL", getSecret("RELEASE_BACKEND_URL", getSecret("BACKEND_URL", "\"https://focuslock-backend.railway.app\"")))
+            // Resolve release URL independently from BACKEND_URL so debug loopback settings never leak into release.
+            buildConfigField("String", "BACKEND_URL", "\"$releaseBackendUrl\"")
         }
         debug {
             isMinifyEnabled = false
@@ -147,6 +151,24 @@ android {
     lint {
         disable += "GradleDependency"
     }
+}
+
+val validateReleaseBackendUrl = tasks.register("validateReleaseBackendUrl") {
+    val urlToCheck = releaseBackendUrl
+    doLast {
+        require(!Regex("^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\]|10\\.0\\.2\\.2)(:|/|$)", RegexOption.IGNORE_CASE).containsMatchIn(urlToCheck)) {
+            "RELEASE_BACKEND_URL must not be loopback in release builds: $urlToCheck"
+        }
+    }
+}
+
+tasks.matching {
+    it.name == "preReleaseBuild" ||
+        it.name == "generateReleaseBuildConfig" ||
+        it.name == "assembleRelease" ||
+        it.name == "bundleRelease"
+}.configureEach {
+    dependsOn(validateReleaseBackendUrl)
 }
 
 // Keeps the ADB reverse tunnel alive after every debug install.

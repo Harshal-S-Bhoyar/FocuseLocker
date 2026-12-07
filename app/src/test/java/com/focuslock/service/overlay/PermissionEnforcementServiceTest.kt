@@ -294,4 +294,37 @@ class PermissionEnforcementServiceTest {
             .apply { isAccessible = true }
         assertNull(composeField.get(service))
     }
+
+    @Test
+    fun `onEnableAutostart hides overlay when settings launch succeeds and keeps it on failure`() {
+        val controller = Robolectric.buildService(PermissionEnforcementService::class.java).create()
+        val service = controller.get()
+        val wm = mockk<WindowManager>(relaxed = true)
+        PermissionEnforcementService::class.java.getDeclaredField("windowManager").apply {
+            isAccessible = true
+            set(service, wm)
+        }
+        val composeField = PermissionEnforcementService::class.java.getDeclaredField("composeView").apply {
+            isAccessible = true
+        }
+        composeField.set(service, androidx.compose.ui.platform.ComposeView(context))
+        service.gracePeriodEndTime = 123L
+
+        mockkObject(com.focuslock.util.OemAutostartHelper)
+        every { com.focuslock.util.OemAutostartHelper.openAutostartSettings(any()) } returns false
+
+        service.onEnableAutostart()
+
+        assertEquals(123L, service.gracePeriodEndTime)
+        assertNotNull(composeField.get(service))
+        verify(exactly = 0) { wm.removeView(any()) }
+
+        every { com.focuslock.util.OemAutostartHelper.openAutostartSettings(any()) } returns true
+
+        service.onEnableAutostart()
+
+        assertTrue(service.gracePeriodEndTime > 123L)
+        assertNull(composeField.get(service))
+        verify(exactly = 1) { wm.removeView(any()) }
+    }
 }

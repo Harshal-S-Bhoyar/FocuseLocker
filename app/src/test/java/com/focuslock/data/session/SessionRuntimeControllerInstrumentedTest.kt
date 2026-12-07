@@ -27,6 +27,66 @@ class SessionRuntimeControllerInstrumentedTest {
     }
 
     @Test
+    fun sameBootRecoveryPreservesExistingMonotonicDeadlineAndNewBootReanchors() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        android.provider.Settings.Global.putInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, 7)
+        val store = PreferencesSessionEnforcementStateStore(context)
+        val controller = SessionRuntimeController(
+            context = context,
+            notificationManager = SessionNotificationManager(context),
+            enforcementStateStore = store
+        )
+
+        val t0Elapsed = android.os.SystemClock.elapsedRealtime()
+        controller.startRuntime(3_600_000L)
+
+        // Simulate wall-clock pushed forward 59m during same-boot recovery: must keep ~1h monotonic anchor.
+        controller.startRuntime(60_000L)
+        val sameBootRemaining = store.getEffectiveRemainingMillis(
+            expiresAtWallMs = 1_000L + 60_000L,
+            nowWallMs = 1_000L,
+            nowElapsedMs = t0Elapsed,
+            bootCount = 7
+        )
+        org.junit.Assert.assertTrue(sameBootRemaining >= 3_500_000L)
+
+        // New boot establishes a fresh anchor.
+        android.provider.Settings.Global.putInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, 8)
+        controller.startRuntime(60_000L)
+        val newBootRemaining = store.getEffectiveRemainingMillis(
+            expiresAtWallMs = 1_000L + 60_000L,
+            nowWallMs = 1_000L,
+            nowElapsedMs = android.os.SystemClock.elapsedRealtime(),
+            bootCount = 8
+        )
+        org.junit.Assert.assertTrue(newBootRemaining <= 60_000L)
+    }
+
+    @Test
+    fun sameBootExtensionRefreshesMonotonicDeadlineAcrossWallClockJump() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        android.provider.Settings.Global.putInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, 9)
+        val store = PreferencesSessionEnforcementStateStore(context)
+        val controller = SessionRuntimeController(
+            context = context,
+            notificationManager = SessionNotificationManager(context),
+            enforcementStateStore = store
+        )
+
+        val t0Elapsed = android.os.SystemClock.elapsedRealtime()
+        controller.startRuntime(600_000L) // 10m initial session
+        controller.refreshMonotonicDeadline(3_600_000L) // extended to 60m on same boot
+
+        val remainingAfterWallJump = store.getEffectiveRemainingMillis(
+            expiresAtWallMs = 1_000L,
+            nowWallMs = 7_200_000L, // wall clock jumped +2h forward
+            nowElapsedMs = t0Elapsed,
+            bootCount = 9
+        )
+        org.junit.Assert.assertTrue(remainingAfterWallJump >= 3_500_000L)
+    }
+
+    @Test
     fun retryVpnIfPermittedStartsFocusVpnServiceWhenGrantedAndNotRunning() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         io.mockk.mockkObject(com.focuslock.util.PermissionChecker)

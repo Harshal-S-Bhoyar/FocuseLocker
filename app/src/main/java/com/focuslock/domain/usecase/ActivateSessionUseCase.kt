@@ -7,6 +7,7 @@ import com.focuslock.data.session.SessionRuntimeController
 import com.focuslock.data.worker.WorkScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import javax.inject.Inject
@@ -53,32 +54,35 @@ class ActivateSessionUseCase @Inject constructor(
         val expiresAt = now + durationMillis
         var sessionId: Long? = null
         return try {
-            sessionRuntimeController.ensureRequiredProtectionReady()
-            val activeCategories = blockingRepository.getActiveCategoryKeys()
-            val blockedApps = appBlockSelectionStore.selected.value.toList()
-            // Atomic: a concurrent activation (worker + user tap) can no longer insert a second
-            // ACTIVE row between the check above and this write.
-            val createdSessionId =
-                sessionRepository.startSessionIfNoneActive(expiresAt, activeCategories, blockedApps)
-            if (createdSessionId == null) {
-                val winner = sessionRepository.getActiveSessionSync()
-                return if (winner != null) ActivationResult.AlreadyActive(winner)
-                else ActivationResult.Failed(IllegalStateException("Activation was rejected without a live session."))
+            val activatedSessionId = SessionRuntimeController.sessionLifecycleMutex.withLock {
+                sessionRuntimeController.ensureRequiredProtectionReady()
+                val activeCategories = blockingRepository.getActiveCategoryKeys()
+                val blockedApps = appBlockSelectionStore.selected.value.toList()
+                // Atomic: a concurrent activation (worker + user tap) can no longer insert a second
+                // ACTIVE row between the check above and this write.
+                val createdSessionId =
+                    sessionRepository.startSessionIfNoneActive(expiresAt, activeCategories, blockedApps)
+                if (createdSessionId == null) {
+                    val winner = sessionRepository.getActiveSessionSync()
+                    return if (winner != null) ActivationResult.AlreadyActive(winner)
+                    else ActivationResult.Failed(IllegalStateException("Activation was rejected without a live session."))
+                }
+                sessionId = createdSessionId
+                workScheduler.scheduleSessionTimers(expiresAt)
+                sessionRuntimeController.startRuntime(durationMillis)
+                createdSessionId
             }
-            sessionId = createdSessionId
-            workScheduler.scheduleSessionTimers(expiresAt)
-            sessionRuntimeController.startRuntime(durationMillis)
             // Clear only after everything succeeded so a scheduler/runtime failure preserves selection for retry
             appBlockSelectionStore.clear()
-            Timber.i("ActivateSessionUseCase: Session successfully activated. SessionId: $createdSessionId, expiresAt: $expiresAt")
-            ActivationResult.Activated(createdSessionId, expiresAt)
+            Timber.i("ActivateSessionUseCase: Session successfully activated. SessionId: $activatedSessionId, expiresAt: $expiresAt")
+            ActivationResult.Activated(activatedSessionId, expiresAt)
         } catch (e: CancellationException) {
             Timber.w(e, "ActivateSessionUseCase: Activation cancelled. Rolling back.")
-            rollbackActivation(sessionId)
+            sessionId?.let { rollbackActivation(it) }
             throw e
         } catch (e: Exception) {
             Timber.e(e, "ActivateSessionUseCase: Error activating session. Rolling back.")
-            rollbackActivation(sessionId)
+            sessionId?.let { rollbackActivation(it) }
             ActivationResult.Failed(e)
         }
     }

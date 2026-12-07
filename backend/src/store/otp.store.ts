@@ -201,6 +201,10 @@ export class OtpStore implements OtpStorage {
         return check.result;
       }
       const isValid = await verifyOtp(check.entry.otpHash);
+      const current = this.store.get(key);
+      if (current !== check.entry) {
+        return { valid: false, reason: current ? "invalid" : "not_found" };
+      }
       if (isValid) {
         this.store.delete(key);
         return { valid: true };

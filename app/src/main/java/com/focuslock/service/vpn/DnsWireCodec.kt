@@ -186,6 +186,9 @@ internal object DnsWireCodec {
             if (type == expectedQtype && rdLen == expectedRdLen) {
                 rrs.add(ttl to dns.copyOfRange(pos, pos + rdLen))
             } else if (type == QTYPE_CNAME) {
+                if (skipDnsName(dns, pos, pos + rdLen) != pos + rdLen) {
+                    return ParsedVipResponse(emptyList(), null, RCODE_SERVFAIL)
+                }
                 val decoded = readDnsName(dns, pos) ?: return ParsedVipResponse(emptyList(), null, RCODE_SERVFAIL)
                 minCnameTtl = minCnameTtl?.let { minOf(it, ttl) } ?: ttl
                 if (cnameTarget == null) cnameTarget = decoded

@@ -2,6 +2,7 @@ package com.focuslock.domain.usecase
 
 import com.focuslock.data.repository.ScheduleRepository
 import com.focuslock.data.repository.SessionRepository
+import com.focuslock.data.session.SessionRuntimeController
 import com.focuslock.data.worker.WorkScheduler
 import java.time.LocalDateTime
 import javax.inject.Inject
@@ -19,7 +20,8 @@ class ReconcileScheduledSessionUseCase @Inject constructor(
     private val sessionRepository: SessionRepository,
     private val scheduleRepository: ScheduleRepository,
     private val scheduleEngine: ScheduleEngine,
-    private val workScheduler: WorkScheduler
+    private val workScheduler: WorkScheduler,
+    private val sessionRuntimeController: SessionRuntimeController
 ) {
     sealed interface Result {
         /** No live session: nothing to reconcile. */
@@ -44,6 +46,7 @@ class ReconcileScheduledSessionUseCase @Inject constructor(
         if (windowEnd <= session.expiresAt) return Result.Unchanged(session.expiresAt)
 
         sessionRepository.extendSession(session.id, windowEnd)
+        sessionRuntimeController.refreshMonotonicDeadline(remaining)
         workScheduler.scheduleSessionTimers(windowEnd)
         Timber.i("ReconcileScheduledSessionUseCase: session ${session.id} extended to $windowEnd")
         return Result.Extended(windowEnd)

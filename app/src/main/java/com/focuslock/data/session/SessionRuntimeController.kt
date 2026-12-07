@@ -13,6 +13,7 @@ import com.focuslock.service.vpn.FocusVpnService
 import com.focuslock.service.watchdog.PermissionWatchdogService
 import com.focuslock.util.PermissionChecker
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.sync.Mutex
 import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -55,6 +56,14 @@ class SessionRuntimeController @Inject constructor(
         PermissionWatchdogService.start(context)
     }
 
+    fun refreshMonotonicDeadline(remainingMillis: Long) {
+        enforcementStateStore.refreshMonotonicDeadline(
+            durationMillis = remainingMillis,
+            nowElapsedMs = android.os.SystemClock.elapsedRealtime(),
+            bootCount = currentBootCount(context)
+        )
+    }
+
     fun stopRuntime() {
         enforcementStateStore.setSessionActive(false)
         enforcementStateStore.clearMonotonicDeadline()
@@ -66,6 +75,9 @@ class SessionRuntimeController @Inject constructor(
     }
 
     companion object {
+        // Coordinates session activation and worker teardown so an old worker cannot stop a new session's services.
+        internal val sessionLifecycleMutex = Mutex()
+
         internal fun currentBootCount(context: Context): Int = runCatching {
             android.provider.Settings.Global.getInt(
                 context.contentResolver,

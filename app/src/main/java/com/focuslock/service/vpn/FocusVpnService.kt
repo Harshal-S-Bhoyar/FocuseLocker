@@ -59,6 +59,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import timber.log.Timber
@@ -126,6 +127,10 @@ class FocusVpnService : VpnService() {
     @Volatile
     private var isServiceDestroyed: Boolean = false
 
+    private var curatedPolicyReady: Boolean = false
+    private var autoBlockedPolicyReady: Boolean = false
+    private var keywordsPolicyReady: Boolean = false
+
     @VisibleForTesting
     internal var recoveryBackoffMs: Long = VPN_RECOVERY_BACKOFF_MS
 
@@ -138,13 +143,32 @@ class FocusVpnService : VpnService() {
     private lateinit var dnsConfig: DnsConfig
     private lateinit var okHttpClient: okhttp3.OkHttpClient
 
+    private val privateDnsLock = Any()
+    private var privateDnsStateVersion: Long = 0L
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var privateDnsPollJob: Job? = null
     private val networkPrivateDnsStates = ConcurrentHashMap<Network, Boolean>()
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val overlayShowToken = Any()
     private val bootstrapDns by lazy { BootstrapDns(this) }
     private val protectedSocketFactory by lazy { ProtectedSocketFactory(this) }
+    @Volatile
     private var fallbackOverlayView: View? = null
+
+    private data class SessionPolicyEmission(
+        val sessionId: Long,
+        val expiresAt: Long,
+        val categoryKeys: List<String>,
+        val domains: List<String>
+    )
+
+    private data class ScanPolicySnapshot(
+        val enforcing: Boolean,
+        val keywords: List<String>,
+        val categories: List<String>,
+        val generation: Long,
+        val keywordRevision: Long
+    )
 
     override fun onCreate() {
         super.onCreate()
@@ -196,46 +220,71 @@ class FocusVpnService : VpnService() {
         sessionMonitorJob = serviceScope.launch {
             sessionRepository.getActiveSession().flatMapLatest { session ->
                 if (session == null) {
-                    activeSessionId = null
-                    isSessionEnforcing = false
-                    sessionGeneration.incrementAndGet()
-                    cancelActiveSmartScanJobs()
-                    activeSessionExpiresAt = null
-                    activeCategoryKeys = emptyList()
                     flowOf(null)
                 } else {
-                    val previousSessionId = activeSessionId
-                    if (previousSessionId != null && previousSessionId != session.id) {
-                        // Invalidate outgoing session A before session B becomes active so A scans cannot apply under B.
-                        sessionGeneration.incrementAndGet()
-                        cancelActiveSmartScanJobs()
-                        synchronized(autoBlockedLock) {
-                            pendingAutoBlockedDomains.clear()
-                        }
-                    }
-                    activeSessionId = session.id
-                    isSessionEnforcing = true
-                    activeSessionExpiresAt = session.expiresAt
                     val keys = session.selectedCategoryKeys.filter { it.isNotBlank() && it != CategoryKey.AUTO_BLOCKED }
-                    activeCategoryKeys = keys
-                    if (keys.isNotEmpty()) {
+                    val domainsFlow = if (keys.isNotEmpty()) {
                         blockingRepository.getDomainsByCategoriesFlow(keys)
                     } else {
                         flowOf(emptyList())
                     }
-                }
-            }.collectLatest { domains ->
-                if (domains == null) {
-                    activeDomains = HashSet()
-                    synchronized(autoBlockedLock) {
-                        autoBlockedDomains = HashSet()
-                        pendingAutoBlockedDomains.clear()
+                    domainsFlow.map { domains ->
+                        SessionPolicyEmission(session.id, session.expiresAt, keys, domains)
                     }
+                }
+            }.collectLatest { emission ->
+                if (emission == null) {
+                    val invalidate: () -> Unit = {
+                        synchronized(autoBlockedLock) {
+                            activeSessionId = null
+                            isSessionEnforcing = false
+                            activeSessionExpiresAt = null
+                            activeCategoryKeys = emptyList()
+                            activeDomains = HashSet()
+                            autoBlockedDomains = HashSet()
+                            pendingAutoBlockedDomains.clear()
+                            curatedPolicyReady = false
+                            sessionGeneration.incrementAndGet()
+                        }
+                    }
+                    if (::smartScanUseCase.isInitialized) {
+                        smartScanUseCase.withPolicyLock(invalidate)
+                    } else {
+                        invalidate()
+                    }
+                    cancelActiveSmartScanJobs()
                     stopVpn()
                 } else {
-                    activeDomains = HashSet(domains.map { it.lowercase() })
-                    Timber.tag(TAG).d("VPN curated blocklist updated: ${activeDomains.size} domains active")
-                    startVpn()
+                    val nextDomains = HashSet(emission.domains.map { it.lowercase() })
+                    var sessionChanged = false
+                    val applySnapshot: () -> Unit = {
+                        synchronized(autoBlockedLock) {
+                            val previousSessionId = activeSessionId
+                            if (previousSessionId != null && previousSessionId != emission.sessionId) {
+                                // Invalidate outgoing session A before session B becomes active so A scans cannot apply under B.
+                                sessionGeneration.incrementAndGet()
+                                pendingAutoBlockedDomains.clear()
+                                sessionChanged = true
+                            }
+                            activeSessionId = emission.sessionId
+                            isSessionEnforcing = true
+                            activeSessionExpiresAt = emission.expiresAt
+                            activeCategoryKeys = emission.categoryKeys
+                            activeDomains = nextDomains
+                            curatedPolicyReady = true
+                        }
+                    }
+                    if (::smartScanUseCase.isInitialized) {
+                        smartScanUseCase.withPolicyLock(applySnapshot)
+                    } else {
+                        applySnapshot()
+                    }
+                    if (sessionChanged) {
+                        cancelActiveSmartScanJobs()
+                        removeFallbackOverlay()
+                    }
+                    Timber.tag(TAG).d("VPN curated blocklist updated: ${nextDomains.size} domains active")
+                    maybeStartVpnIfReady()
                 }
             }
         }
@@ -245,12 +294,14 @@ class FocusVpnService : VpnService() {
         if (autoBlockedObserverJob?.isActive == true) return
         autoBlockedObserverJob = serviceScope.launch {
             blockingRepository.getAutoBlockedDomainsFlow()
-                .collectLatest { domains ->
+                .collect { domains ->
                     val nextRepoSet = HashSet(domains.map { it.lowercase() })
                     synchronized(autoBlockedLock) {
                         autoBlockedDomains = nextRepoSet
                         pendingAutoBlockedDomains.removeAll(nextRepoSet)
+                        autoBlockedPolicyReady = true
                     }
+                    maybeStartVpnIfReady()
                 }
         }
     }
@@ -259,21 +310,43 @@ class FocusVpnService : VpnService() {
         if (keywordObserverJob?.isActive == true) return
         keywordObserverJob = serviceScope.launch {
             getActiveKeywordsUseCase().collectLatest { keywords ->
-                activeKeywords = keywords
-                keywordRevision.incrementAndGet()
-                compiledKeywordRules = DnsPolicyEvaluator.compileKeywordRules(keywords)
+                synchronized(autoBlockedLock) {
+                    activeKeywords = keywords
+                    keywordRevision.incrementAndGet()
+                    compiledKeywordRules = DnsPolicyEvaluator.compileKeywordRules(keywords)
+                }
                 keywordScanner.rebuild(keywords)
                 if (::smartScanUseCase.isInitialized) {
                     smartScanUseCase.clearCache()
                 }
+                synchronized(autoBlockedLock) {
+                    keywordsPolicyReady = true
+                }
+                maybeStartVpnIfReady()
             }
+        }
+    }
+
+    private fun areAllPolicySourcesReady(): Boolean = synchronized(autoBlockedLock) {
+        curatedPolicyReady && autoBlockedPolicyReady && keywordsPolicyReady
+    }
+
+    private fun maybeStartVpnIfReady() {
+        if (isSessionEnforcing && areAllPolicySourcesReady()) {
+            startVpn()
         }
     }
 
     private fun startVpn() {
         try {
             synchronized(vpnInterfaceLock) {
-                if (vpnInterface != null || !isSessionEnforcing || vpnRevoked || isDeliberateStop || isServiceDestroyed) {
+                if (vpnInterface != null ||
+                    !isSessionEnforcing ||
+                    !areAllPolicySourcesReady() ||
+                    vpnRevoked ||
+                    isDeliberateStop ||
+                    isServiceDestroyed
+                ) {
                     return
                 }
                 val builder = Builder()
@@ -387,14 +460,20 @@ class FocusVpnService : VpnService() {
 
     private fun stopVpn() {
         isDeliberateStop = true
-        activeSessionId = null
-        isSessionEnforcing = false
-        sessionGeneration.incrementAndGet()
-        mainHandler.removeCallbacksAndMessages(null)
+        mainHandler.removeCallbacksAndMessages(overlayShowToken)
         cancelActiveSmartScanJobs()
         synchronized(autoBlockedLock) {
+            activeSessionId = null
+            isSessionEnforcing = false
+            activeSessionExpiresAt = null
+            activeCategoryKeys = emptyList()
+            activeDomains = HashSet()
             autoBlockedDomains = HashSet()
             pendingAutoBlockedDomains.clear()
+            curatedPolicyReady = false
+            autoBlockedPolicyReady = false
+            keywordsPolicyReady = false
+            sessionGeneration.incrementAndGet()
         }
         val (ifaceToClose, loopToCancel) = synchronized(vpnInterfaceLock) {
             isVpnRunning = false
@@ -432,10 +511,10 @@ class FocusVpnService : VpnService() {
     }
 
     internal fun isDomainOrParentBlocked(domain: String): Boolean {
-        val currentCurated = activeDomains
         var currentDomain = domain.trimEnd('.').lowercase()
 
         synchronized(autoBlockedLock) {
+            val currentCurated = activeDomains
             val currentAuto = autoBlockedDomains
             while (currentDomain.isNotEmpty()) {
                 if (currentCurated.contains(currentDomain) ||
@@ -452,10 +531,20 @@ class FocusVpnService : VpnService() {
         return false
     }
 
-    private fun recordPendingAutoBlock(domain: String) {
+    private fun recordPendingAutoBlock(
+        domain: String,
+        expectedGeneration: Long,
+        expectedKeywordRevision: Long
+    ) {
         val normalized = domain.trimEnd('.').lowercase()
         synchronized(autoBlockedLock) {
-            if (!isSessionEnforcing) return
+            if (!isSessionEnforcing ||
+                isServiceDestroyed ||
+                sessionGeneration.get() != expectedGeneration ||
+                keywordRevision.get() != expectedKeywordRevision
+            ) {
+                return
+            }
             if (!autoBlockedDomains.contains(normalized)) {
                 pendingAutoBlockedDomains.add(normalized)
             }
@@ -465,12 +554,20 @@ class FocusVpnService : VpnService() {
     @VisibleForTesting
     internal fun maybeScheduleSmartScan(domain: String, qtype: Int) {
         if (qtype != 1 && qtype != 28) return
-        if (!isSessionEnforcing) return
         if (!::sessionEnforcementStateStore.isInitialized || !::smartScanUseCase.isInitialized || !::keywordScanner.isInitialized) return
         if (!sessionEnforcementStateStore.isBrowserForeground() || !isDisplayInteractive()) return
 
-        val keywordsSnapshot = activeKeywords
-        if (keywordsSnapshot.isEmpty() || !keywordScanner.isReady()) return
+        val snapshot = synchronized(autoBlockedLock) {
+            ScanPolicySnapshot(
+                enforcing = isSessionEnforcing && !isServiceDestroyed,
+                keywords = activeKeywords.toList(),
+                categories = activeCategoryKeys.toList(),
+                generation = sessionGeneration.get(),
+                keywordRevision = keywordRevision.get()
+            )
+        }
+        val keywordsSnapshot = snapshot.keywords
+        if (!snapshot.enforcing || keywordsSnapshot.isEmpty() || !keywordScanner.isReady()) return
         if (DnsPolicyEvaluator.isSearchEngineHost(domain)) return
         if (isDoHBootstrapHost(domain)) return
         if (isDomainOrParentBlocked(domain)) return
@@ -483,14 +580,15 @@ class FocusVpnService : VpnService() {
             return
         }
 
-        val categoriesSnapshot = activeCategoryKeys
-        val admittedGeneration = sessionGeneration.get()
-        val admittedKeywordRevision = keywordRevision.get()
-        fun isScanCurrent(): Boolean =
+        val categoriesSnapshot = snapshot.categories
+        val admittedGeneration = snapshot.generation
+        val admittedKeywordRevision = snapshot.keywordRevision
+        fun isScanCurrent(): Boolean = synchronized(autoBlockedLock) {
             isSessionEnforcing &&
                 !isServiceDestroyed &&
                 sessionGeneration.get() == admittedGeneration &&
                 keywordRevision.get() == admittedKeywordRevision
+        }
 
         val permitReleased = AtomicBoolean(false)
         fun releasePermit() {
@@ -515,9 +613,14 @@ class FocusVpnService : VpnService() {
                     }
                     when (result) {
                         is SmartScanResult.Blocked -> {
-                            recordPendingAutoBlock(rootDomain)
+                            recordPendingAutoBlock(rootDomain, admittedGeneration, admittedKeywordRevision)
                             if (sessionEnforcementStateStore.isBrowserForeground() && isDisplayInteractive()) {
-                                launchBlockingOverlay(result.keyword, "KEYWORD_MATCH")
+                                launchBlockingOverlay(
+                                    matchedTerm = result.keyword,
+                                    blockReason = "KEYWORD_MATCH",
+                                    expectedGeneration = admittedGeneration,
+                                    expectedKeywordRevision = admittedKeywordRevision
+                                )
                             }
                         }
                         is SmartScanResult.FetchFailed -> {
@@ -569,30 +672,49 @@ class FocusVpnService : VpnService() {
     }
 
     @VisibleForTesting
-    internal fun launchBlockingOverlay(matchedTerm: String, blockReason: String) {
-        val remainingMillis = ((activeSessionExpiresAt ?: 0L) - System.currentTimeMillis()).coerceAtLeast(0L)
-        if (!SessionRuntimeController.startBlockingOverlay(this, matchedTerm, blockReason, remainingMillis)) {
-            Timber.tag(TAG).w("BlockingOverlayService FGS start denied/failed; using Android-allowed explanation fallback")
-            deliverBlockingExplanationFallback(matchedTerm, blockReason)
-        }
-    }
-
-    private fun deliverBlockingExplanationFallback(matchedTerm: String, blockReason: String) {
-        val expectedGeneration = sessionGeneration.get()
-        fun isFallbackValid(): Boolean =
+    internal fun launchBlockingOverlay(
+        matchedTerm: String,
+        blockReason: String,
+        expectedGeneration: Long = sessionGeneration.get(),
+        expectedKeywordRevision: Long = keywordRevision.get()
+    ) {
+        val isCurrent = synchronized(autoBlockedLock) {
             !isServiceDestroyed &&
                 !isDeliberateStop &&
                 isSessionEnforcing &&
-                sessionGeneration.get() == expectedGeneration
+                sessionGeneration.get() == expectedGeneration &&
+                keywordRevision.get() == expectedKeywordRevision
+        }
+        if (!isCurrent) return
+        val remainingMillis = ((activeSessionExpiresAt ?: 0L) - System.currentTimeMillis()).coerceAtLeast(0L)
+        if (!SessionRuntimeController.startBlockingOverlay(this, matchedTerm, blockReason, remainingMillis)) {
+            Timber.tag(TAG).w("BlockingOverlayService FGS start denied/failed; using Android-allowed explanation fallback")
+            deliverBlockingExplanationFallback(matchedTerm, blockReason, expectedGeneration, expectedKeywordRevision)
+        }
+    }
+
+    private fun deliverBlockingExplanationFallback(
+        matchedTerm: String,
+        blockReason: String,
+        expectedGeneration: Long = sessionGeneration.get(),
+        expectedKeywordRevision: Long = keywordRevision.get()
+    ) {
+        fun isFallbackValid(): Boolean = synchronized(autoBlockedLock) {
+            !isServiceDestroyed &&
+                !isDeliberateStop &&
+                isSessionEnforcing &&
+                sessionGeneration.get() == expectedGeneration &&
+                keywordRevision.get() == expectedKeywordRevision
+        }
 
         if (!isFallbackValid()) return
         if (PermissionChecker.isOverlayPermissionGranted(this)) {
-            mainHandler.post {
-                if (!isFallbackValid()) return@post
+            mainHandler.postAtTime({
+                if (!isFallbackValid()) return@postAtTime
                 if (!showFallbackOverlayWindow(matchedTerm, blockReason)) {
                     postBlockingExplanationNotification(matchedTerm, blockReason)
                 }
-            }
+            }, overlayShowToken, android.os.SystemClock.uptimeMillis())
         } else {
             postBlockingExplanationNotification(matchedTerm, blockReason)
         }
@@ -664,8 +786,10 @@ class FocusVpnService : VpnService() {
 
     private fun removeFallbackOverlay() {
         val view = fallbackOverlayView ?: return
-        fallbackOverlayView = null
         val removeAction = Runnable {
+            if (fallbackOverlayView === view) {
+                fallbackOverlayView = null
+            }
             val wm = getSystemService(WindowManager::class.java)
             runCatching { wm?.removeView(view) }
         }
@@ -708,12 +832,21 @@ class FocusVpnService : VpnService() {
     @VisibleForTesting
     internal fun registerPrivateDnsMonitor() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-            sessionEnforcementStateStore.setPrivateDnsActive(false)
+            synchronized(privateDnsLock) {
+                if (!isServiceDestroyed && ::sessionEnforcementStateStore.isInitialized) {
+                    sessionEnforcementStateStore.setPrivateDnsActive(false)
+                }
+            }
             return
         }
         val cm = getSystemService(ConnectivityManager::class.java)
         if (cm == null) {
-            sessionEnforcementStateStore.setPrivateDnsActive(PermissionChecker.isPrivateDnsActive(this))
+            val active = PermissionChecker.isPrivateDnsActive(this)
+            synchronized(privateDnsLock) {
+                if (!isServiceDestroyed && ::sessionEnforcementStateStore.isInitialized) {
+                    sessionEnforcementStateStore.setPrivateDnsActive(active)
+                }
+            }
             return
         }
         val request = NetworkRequest.Builder()
@@ -727,66 +860,117 @@ class FocusVpnService : VpnService() {
                     .onFailure { Timber.tag(TAG).w(it, "Failed to read link properties for available network") }
                     .getOrNull()
                     ?.let { props ->
-                        networkPrivateDnsStates[network] = props.isPrivateDnsActive
-                        publishPrivateDnsState()
+                        synchronized(privateDnsLock) {
+                            if (isServiceDestroyed || networkCallback !== this) return
+                            networkPrivateDnsStates[network] = props.isPrivateDnsActive
+                            privateDnsStateVersion++
+                            publishPrivateDnsStateLocked()
+                        }
                     }
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                 // Evaluate supplied LinkProperties directly; synchronous getLinkProperties() can lag handoffs.
-                networkPrivateDnsStates[network] = linkProperties.isPrivateDnsActive
-                publishPrivateDnsState()
+                synchronized(privateDnsLock) {
+                    if (isServiceDestroyed || networkCallback !== this) return
+                    networkPrivateDnsStates[network] = linkProperties.isPrivateDnsActive
+                    privateDnsStateVersion++
+                    publishPrivateDnsStateLocked()
+                }
             }
 
             override fun onLost(network: Network) {
                 // Drop lost network immediately so Wi-Fi->cellular handoffs clear stale Private DNS state at once.
-                networkPrivateDnsStates.remove(network)
-                publishPrivateDnsState()
+                synchronized(privateDnsLock) {
+                    if (isServiceDestroyed || networkCallback !== this) return
+                    networkPrivateDnsStates.remove(network)
+                    privateDnsStateVersion++
+                    publishPrivateDnsStateLocked()
+                }
             }
         }
-        networkCallback = callback
+        synchronized(privateDnsLock) {
+            if (isServiceDestroyed) return
+            networkCallback = callback
+            privateDnsStateVersion++
+        }
         runCatching { cm.registerNetworkCallback(request, callback) }
             .onFailure {
                 Timber.tag(TAG).w(it, "Failed to register Private DNS network callback")
-                if (::sessionEnforcementStateStore.isInitialized) {
-                    sessionEnforcementStateStore.setPrivateDnsActive(PermissionChecker.isPrivateDnsActive(this))
+                val active = PermissionChecker.isPrivateDnsActive(this)
+                synchronized(privateDnsLock) {
+                    if (networkCallback === callback) {
+                        networkCallback = null
+                        privateDnsStateVersion++
+                    }
+                    if (!isServiceDestroyed && ::sessionEnforcementStateStore.isInitialized) {
+                        sessionEnforcementStateStore.setPrivateDnsActive(active)
+                    }
                 }
             }
         privateDnsPollJob?.cancel()
         privateDnsPollJob = serviceScope.launch {
             while (isActive) {
                 delay(PRIVATE_DNS_POLL_INTERVAL_MS)
-                if (!isSessionEnforcing || isServiceDestroyed) continue
+                val (shouldPoll, versionBefore, expectedCallback) = synchronized(privateDnsLock) {
+                    Triple(
+                        isSessionEnforcing && !isServiceDestroyed,
+                        privateDnsStateVersion,
+                        networkCallback
+                    )
+                }
+                if (!shouldPoll) continue
                 val fallbackActive = PermissionChecker.isPrivateDnsActive(this@FocusVpnService)
-                if (::sessionEnforcementStateStore.isInitialized && (networkPrivateDnsStates.isEmpty() || fallbackActive)) {
-                    sessionEnforcementStateStore.setPrivateDnsActive(fallbackActive)
+                synchronized(privateDnsLock) {
+                    if (!isSessionEnforcing ||
+                        isServiceDestroyed ||
+                        networkCallback !== expectedCallback ||
+                        privateDnsStateVersion != versionBefore
+                    ) {
+                        return@synchronized
+                    }
+                    if (networkPrivateDnsStates.isEmpty() || fallbackActive) {
+                        publishPrivateDnsStateLocked(fallbackActive)
+                    }
                 }
             }
         }
     }
 
     private fun publishPrivateDnsState() {
+        synchronized(privateDnsLock) {
+            publishPrivateDnsStateLocked()
+        }
+    }
+
+    private fun publishPrivateDnsStateLocked(active: Boolean = networkPrivateDnsStates.values.any { it }) {
+        if (isServiceDestroyed) return
         if (::sessionEnforcementStateStore.isInitialized) {
-            sessionEnforcementStateStore.setPrivateDnsActive(networkPrivateDnsStates.values.any { it })
+            sessionEnforcementStateStore.setPrivateDnsActive(active)
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        isServiceDestroyed = true
         isDeliberateStop = true
         sessionGeneration.incrementAndGet()
         if (::pageSignalFetcher.isInitialized) {
             pageSignalFetcher.clearVpnService(this)
         }
-        networkCallback?.let { cb ->
+        val callbackToUnregister: ConnectivityManager.NetworkCallback?
+        synchronized(privateDnsLock) {
+            isServiceDestroyed = true
+            callbackToUnregister = networkCallback
+            networkCallback = null
+            networkPrivateDnsStates.clear()
+            privateDnsStateVersion++
+            if (::sessionEnforcementStateStore.isInitialized) {
+                sessionEnforcementStateStore.setPrivateDnsActive(false)
+            }
+        }
+        callbackToUnregister?.let { cb ->
             val cm = getSystemService(ConnectivityManager::class.java)
             runCatching { cm?.unregisterNetworkCallback(cb) }
-            networkCallback = null
-        }
-        networkPrivateDnsStates.clear()
-        if (::sessionEnforcementStateStore.isInitialized) {
-            sessionEnforcementStateStore.setPrivateDnsActive(false)
         }
         stopVpn()
         serviceScope.cancel()

@@ -375,15 +375,16 @@ class ScheduleEditorViewModelTest {
     }
 
     @Test
-    fun `startArming publishes Failed and error when scheduleNextWindowAlarm throws`() = runTest(testDispatcher) {
+    fun `startArming falls back to periodic checks when scheduleNextWindowAlarm throws`() = runTest(testDispatcher) {
         coEvery { workScheduler.scheduleNextWindowAlarm(any(), any()) } throws IllegalStateException("alarm limit")
 
         viewModel.startArming()
         advanceUntilIdle()
 
         assertFalse(viewModel.isArming.value)
-        assertEquals(ScheduleArmOutcome.Failed, viewModel.armOutcome.value)
-        assertTrue(viewModel.error.value?.contains("alarm") == true)
+        assertEquals(ScheduleArmOutcome.ArmedIdle, viewModel.armOutcome.value)
+        assertNull(viewModel.error.value)
+        coVerify { workScheduler.scheduleScheduleChecks() }
     }
 
     @Test

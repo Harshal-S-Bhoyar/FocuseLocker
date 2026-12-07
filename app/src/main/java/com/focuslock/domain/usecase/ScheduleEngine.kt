@@ -125,8 +125,9 @@ class ScheduleEngine @Inject constructor() {
             for (dayOffset in 0..7) {
                 val date = now.toLocalDate().plusDays(dayOffset.toLong())
                 if (date.dayOfWeek.value != w.weekday) continue
-                val start = date.atStartOfDay(zone)
+                val start = date.atStartOfDay()
                     .plusMinutes(w.startMinutes.toLong())
+                    .atZone(zone)
                     .toInstant()
                     .toEpochMilli()
                 if (start > nowMs && (best == null || start < best.startEpochMillis)) {

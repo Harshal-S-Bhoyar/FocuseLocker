@@ -204,9 +204,8 @@ class ScheduleEditorViewModel @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Timber.e(e, "ScheduleEditor: scheduleNextWindowAlarm threw")
-            _error.value = "Schedule armed, but the window alarm could not be set. Please try again."
-            return ScheduleArmOutcome.Failed
+            Timber.w(e, "ScheduleEditor: scheduleNextWindowAlarm threw; relying on periodic checks")
+            false
         }
         if (!alarmArmed) {
             Timber.w("ScheduleEditor: exact/inexact window alarm could not be armed; relying on periodic checks")

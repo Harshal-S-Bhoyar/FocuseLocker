@@ -75,6 +75,7 @@ interface BlockedDomainDao {
         if (existing == null) {
             insertDomain(entity)
         } else if (existing.isAutoBlocked) {
+            if (existing.blockStatus == "PERMANENT" && entity.blockStatus == "CLEAN_CACHE") return
             updateDomain(entity.copy(id = existing.id))
         } else if (entity.blockStatus == "PERMANENT") {
             // Curated row: mark it for live enforcement without replacing its category.

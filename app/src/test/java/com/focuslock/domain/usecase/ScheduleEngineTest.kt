@@ -221,6 +221,39 @@ class ScheduleEngineTest {
         assertEquals("8:2026-10-17", engine.occurrenceKey(saturday, 6, LocalDate.of(2026, 10, 17)))
     }
 
+    @Test
+    fun `next window start preserves wall-clock time on ordinary and DST days`() {
+        val original = TimeZone.getDefault()
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"))
+            val zone = ZoneId.of("America/New_York")
+            val sunday = window(7, 300, 360)
+
+            // Ordinary day: Sunday 2026-10-18 05:00 EDT
+            val ordinaryNow = LocalDateTime.of(2026, 10, 18, 1, 0)
+            assertEquals(
+                ZonedDateTime.of(2026, 10, 18, 5, 0, 0, 0, zone).toInstant().toEpochMilli(),
+                engine.nextStartEpochMillis(listOf(sunday), ordinaryNow)
+            )
+
+            // Spring-forward: 2026-03-08 05:00 EDT (not 06:00 EDT)
+            val springNow = LocalDateTime.of(2026, 3, 8, 1, 0)
+            assertEquals(
+                ZonedDateTime.of(2026, 3, 8, 5, 0, 0, 0, zone).toInstant().toEpochMilli(),
+                engine.nextStartEpochMillis(listOf(sunday), springNow)
+            )
+
+            // Fall-back: 2026-11-01 05:00 EST (not 04:00 EST)
+            val fallNow = LocalDateTime.of(2026, 11, 1, 0, 30)
+            assertEquals(
+                ZonedDateTime.of(2026, 11, 1, 5, 0, 0, 0, zone).toInstant().toEpochMilli(),
+                engine.nextStartEpochMillis(listOf(sunday), fallNow)
+            )
+        } finally {
+            TimeZone.setDefault(original)
+        }
+    }
+
     private fun engineCoveredCount(windows: List<ScheduleWindowEntity>): Int {
         val seen = BooleanArray(MINUTES_PER_WEEK)
         var count = 0

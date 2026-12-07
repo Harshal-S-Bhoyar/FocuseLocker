@@ -30,6 +30,8 @@ await check("detects prefixed and piped search forms", () => {
     "& grep -r foo .",
     "sudo grep foo",
     "env grep foo",
+    "env FOO=bar grep foo app/src",
+    "sudo env FOO=bar time rg foo",
     "command grep foo",
     "git -C app grep foo",
     "git --no-pager grep foo",
@@ -75,6 +77,7 @@ await check("ignores non-search commands", () => {
     "echo hi",
     "cat README.md",
     "FOO=bar npm test",
+    "env FOO=bar npm test",
     'git commit -m "fix; grep"',
     'echo "a && grep"',
     "rtk ls -la",
@@ -90,6 +93,8 @@ await check("ignores non-search commands", () => {
 await check("detects graph data paths", () => {
   assert.equal(isGraphPath("graphify-out/graph.json"), true)
   assert.equal(isGraphPath("graphify-out\\GRAPH_REPORT.md"), true)
+  assert.equal(isGraphPath("graphify-out"), true)
+  assert.equal(isGraphPath("graphify-out/../app/src"), false)
   assert.equal(isGraphPath("app/src/main"), false)
 })
 
@@ -104,17 +109,28 @@ async function expectBlock(fn, pattern) {
   assert.fail("expected the call to be blocked")
 }
 
-async function hooksFor(directory, env = {}) {
+async function withGraphEnforce(value, fn) {
+  const hadKey = Object.prototype.hasOwnProperty.call(process.env, "GRAPH_ENFORCE")
   const saved = process.env.GRAPH_ENFORCE
-  if (env.GRAPH_ENFORCE === undefined) delete process.env.GRAPH_ENFORCE
-  else process.env.GRAPH_ENFORCE = env.GRAPH_ENFORCE
-  const hooks = {}
-  await plugin.setup({
-    location: { directory },
-    tool: { hook: async (name, fn) => void (hooks[name] = fn) },
+  if (value === undefined) delete process.env.GRAPH_ENFORCE
+  else process.env.GRAPH_ENFORCE = value
+  try {
+    return await fn()
+  } finally {
+    if (hadKey) process.env.GRAPH_ENFORCE = saved
+    else delete process.env.GRAPH_ENFORCE
+  }
+}
+
+async function hooksFor(directory, env = {}) {
+  return withGraphEnforce(env.GRAPH_ENFORCE, async () => {
+    const hooks = {}
+    await plugin.setup({
+      location: { directory },
+      tool: { hook: async (name, fn) => void (hooks[name] = fn) },
+    })
+    return hooks["execute.before"]
   })
-  process.env.GRAPH_ENFORCE = saved
-  return hooks["execute.before"]
 }
 
 await check("blocks the grep tool", async () => {
@@ -133,6 +149,10 @@ await check("allows the documented override", async () => {
   await before({ tool: "bash", input: { command: "GRAPH_OVERRIDE=1 grep -r foo ." } })
   // PowerShell form: `$env:GRAPH_OVERRIDE=1; <cmd>` is the only valid spelling on Windows.
   await before({ tool: "bash", input: { command: "$env:GRAPH_OVERRIDE=1; Select-String foo" } })
+  await before({ tool: "bash", input: { command: 'bash -c "GRAPH_OVERRIDE=1 grep -r foo app/src"' } })
+  await expectBlock(() => before({ tool: "bash", input: { command: 'bash -c "grep \"GRAPH_OVERRIDE=1\" app/src"' } }), /Graph-first rule/)
+  await expectBlock(() => before({ tool: "bash", input: { command: 'grep "GRAPH_OVERRIDE=1" app/src' } }), /Graph-first rule/)
+  await expectBlock(() => before({ tool: "bash", input: { command: "rg foo GRAPH_OVERRIDE=1" } }), /Graph-first rule/)
 })
 
 await check("graphify's echo prefix does not whitelist the real command", async () => {
@@ -147,6 +167,28 @@ await check("graphify's echo prefix does not whitelist the real command", async 
 await check("allows reads under graphify-out", async () => {
   const before = await hooksFor(repo)
   await before({ tool: "grep", input: { pattern: "foo", path: "graphify-out/graph.json" } })
+  await before({ tool: "bash", input: { command: "grep foo graphify-out/graph.json" } })
+  await before({ tool: "bash", input: { command: "find -P graphify-out -name '*.json'" } })
+  await before({ tool: "bash", input: { command: "grep --regexp=foo graphify-out/graph.json" } })
+  await before({ tool: "bash", input: { command: "grep -efoo graphify-out/graph.json" } })
+  await before({ tool: "bash", input: { command: "grep -e foo graphify-out/graph.json" } })
+  await before({ tool: "bash", input: { command: "grep -c foo graphify-out/graph.json" } })
+  await before({ tool: "bash", input: { command: "grep -C 2 foo graphify-out/graph.json" } })
+  await before({ tool: "bash", input: { command: "rg --files graphify-out/" } })
+  await before({ tool: "bash", input: { command: "git -C graphify-out grep foo ." } })
+  await before({ tool: "bash", input: { command: "git -C graphify-out grep --no-index foo graph.json" } })
+  await before({ tool: "bash", input: { command: 'bash -c "rg foo graphify-out/graph.json"' } })
+  await expectBlock(() => before({ tool: "bash", input: { command: "find -P app/src -name '*.kt'" } }), /Graph-first rule/)
+  await expectBlock(() => before({ tool: "bash", input: { command: "grep --regexp=foo app/src" } }), /Graph-first rule/)
+  await expectBlock(() => before({ tool: "bash", input: { command: "grep -c foo app/src" } }), /Graph-first rule/)
+  await expectBlock(() => before({ tool: "bash", input: { command: "rg --files app/src" } }), /Graph-first rule/)
+  await expectBlock(() => before({ tool: "bash", input: { command: "rg --files" } }), /Graph-first rule/)
+  await expectBlock(() => before({ tool: "bash", input: { command: "git -C .. grep foo graphify-out/graph.json" } }), /Graph-first rule/)
+  await expectBlock(() => before({ tool: "bash", input: { command: "git -C app grep foo ." } }), /Graph-first rule/)
+  await expectBlock(() => before({ tool: "grep", input: { pattern: "foo", path: "graphify-out/../app/src" } }), /Graph-first rule/)
+  await expectBlock(() => before({ tool: "bash", input: { command: "grep foo graphify-out/../app/src" } }), /Graph-first rule/)
+  await expectBlock(() => before({ tool: "bash", input: { command: "grep foo graphify-out/graph.json app/src" } }), /Graph-first rule/)
+  await expectBlock(() => before({ tool: "bash", input: { command: 'bash -c "grep foo graphify-out/../app/src"' } }), /Graph-first rule/)
 })
 
 await check("leaves non-search tools and commands alone", async () => {
@@ -167,12 +209,18 @@ await check("stays off with GRAPH_ENFORCE=off", async () => {
 })
 
 await check("V1 server() blocks the same calls", async () => {
-  const hooks = await plugin.server({ directory: repo })
+  const hooks = await withGraphEnforce(undefined, () => plugin.server({ directory: repo }))
   await assert.rejects(
     () => hooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "rg foo" } }),
     /Graph-first rule/
   )
   await hooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "git log" } })
+})
+
+await check("blocks rtk-wrapped search in both hook orders", async () => {
+  const before = await hooksFor(repo)
+  await expectBlock(() => before({ tool: "bash", input: { command: "rtk rg foo" } }), /Graph-first rule/)
+  await expectBlock(() => before({ tool: "bash", input: { command: "rg foo" } }), /Graph-first rule/)
 })
 
 console.log(checks.join("\n"))

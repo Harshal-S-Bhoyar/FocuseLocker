@@ -101,4 +101,27 @@ class BootstrapDnsTest {
         }
         io.mockk.verify(exactly = 0) { vpnService.protect(any<java.net.DatagramSocket>()) }
     }
+
+    @Test
+    fun `parseAddressList accepts numeric IPv4 and IPv6 and ignores empty, hostname, and invalid tokens`() {
+        val parseAddressListMethod = BootstrapDns::class.java.getDeclaredMethod("parseAddressList", String::class.java)
+        parseAddressListMethod.isAccessible = true
+
+        @Suppress("UNCHECKED_CAST")
+        val emptyResult = parseAddressListMethod.invoke(
+            bootstrapDns,
+            " , , dns.nextdns.io, 999.1.1.1, \u0661.\u0662.\u0663.\u0664, :::, +1::2 "
+        ) as List<InetAddress>
+        assertTrue(emptyResult.isEmpty())
+
+        @Suppress("UNCHECKED_CAST")
+        val mixedResult = parseAddressListMethod.invoke(
+            bootstrapDns,
+            " , 45.90.28.0, bad.hostname.invalid, 2a07:a8c0::, ::ffff:192.0.2.1, "
+        ) as List<InetAddress>
+        assertEquals(3, mixedResult.size)
+        assertEquals("45.90.28.0", mixedResult[0].hostAddress)
+        assertEquals("2a07:a8c0:0:0:0:0:0:0", mixedResult[1].hostAddress)
+        assertEquals("192.0.2.1", mixedResult[2].hostAddress)
+    }
 }
