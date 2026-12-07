@@ -58,8 +58,9 @@ Unlike other blocker apps where a single tap removes the block, FocusLock create
 
 | Method | Mechanism | Engine |
 |--------|-----------|--------|
-| **Keyword Blocking** | Intercepts browser URLs containing custom keywords | `AccessibilityService` |
+| **Keyword Blocking** | Matches DNS hostnames against custom keywords + async Smart Scan metadata/DoH check | `Local VPN (TUN)` + `SmartScanUseCase` |
 | **Domain Blocking** | Blocks entire domains by category via DNS interception | `Local VPN (TUN)` |
+| **App & Settings Blocking** | Polls foreground usage events via `PACKAGE_USAGE_STATS` to block selected apps & guarded settings | `PermissionWatchdogService` + `BlockingOverlayService` |
 
 - ⚡ Works across **all installed browsers** (Chrome, Firefox, Brave, Opera, Edge, DuckDuckGo, Samsung, Kiwi, UC)
 - ⚡ Up to **50 custom keywords** + 6 preset content categories
@@ -116,7 +117,7 @@ flowchart TD
 ### ◈ Settings Protection
 
 During an active session, the app **blocks attempts** to:
-- `[ BLOCKED ]` Disable the Accessibility Service
+- `[ BLOCKED ]` Revoke Usage Access (`PACKAGE_USAGE_STATS`)
 - `[ BLOCKED ]` Turn off the VPN
 - `[ BLOCKED ]` Revoke Device Admin privileges
 - `[ BLOCKED ]` Navigate to FocusLock settings in Android Settings
@@ -274,7 +275,7 @@ flowchart TB
 | Database | `Room 2.7+ (SQLite) + Kotlin Flow` | Reactive local storage |
 | Networking | `Retrofit + OkHttp + Kotlin Serialization` | Type-safe HTTP |
 | Background | `WorkManager` | Reliable across process death & reboot |
-| Services | `AccessibilityService, VpnService, DeviceAdmin, PermissionEnforcementService` | Core blocking + permission health |
+| Services | `VpnService, PermissionWatchdogService, BlockingOverlayService, PermissionEnforcementService, DeviceAdmin` | Core blocking + permission health |
 | Async | `Kotlin Coroutines only` | No RxJava, no callbacks |
 | Security | `AndroidX Security Crypto` | Encrypted shared preferences |
 | Logging | `Timber` | Stripped in release via ProGuard |
@@ -344,7 +345,7 @@ All endpoints are prefixed with `/api` and protected by dual rate limiters (IP +
 
 | Permission | Engine | If Denied |
 |------------|--------|-----------| 
-| `BIND_ACCESSIBILITY_SERVICE` | Keyword detection | Keyword blocking disabled |
+| `PACKAGE_USAGE_STATS` | Foreground app & settings monitoring (Usage Access) | App blocking & settings protection disabled |
 | `BIND_VPN_SERVICE` | DNS domain blocking | Domain blocking disabled |
 | `BIND_DEVICE_ADMIN` | Uninstall prevention | Timer lock not enforced |
 | `RECEIVE_BOOT_COMPLETED` | Session survives reboot | Session lost on reboot |
@@ -376,17 +377,14 @@ git clone https://github.com/Harshal-S-Bhoyar/FocuseLocker.git
 cd FocuseLocker
 ```
 
-### 2. Build Android App
+### 2. Build & Install Android App
 
 ```bash
 # Set environment variable (Windows)
 set ANDROID_HOME=C:\Users\<YOUR_USERNAME>\AndroidSDK
 
-# Build debug APK
-gradlew.bat assembleDebug
-
-# Install on connected device
-adb install -r app\build\outputs\apk\debug\app-debug.apk
+# Build, install debug APK, and start ADB reverse tunnel (tcp:3000)
+gradlew.bat installDebug
 ```
 
 ### 3. Start Backend
