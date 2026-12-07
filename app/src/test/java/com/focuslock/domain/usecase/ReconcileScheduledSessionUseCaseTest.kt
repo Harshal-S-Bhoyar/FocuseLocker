@@ -3,6 +3,7 @@ package com.focuslock.domain.usecase
 import com.focuslock.data.local.entity.ScheduleWindowEntity
 import com.focuslock.data.repository.ScheduleRepository
 import com.focuslock.data.repository.SessionRepository
+import com.focuslock.data.session.SessionRuntimeController
 import com.focuslock.data.worker.WorkScheduler
 import com.focuslock.domain.model.Session
 import com.focuslock.domain.model.SessionStatus
@@ -20,12 +21,14 @@ class ReconcileScheduledSessionUseCaseTest {
     private val sessionRepository = mockk<SessionRepository>(relaxed = true)
     private val scheduleRepository = mockk<ScheduleRepository>(relaxed = true)
     private val workScheduler = mockk<WorkScheduler>(relaxed = true)
+    private val sessionRuntimeController = mockk<SessionRuntimeController>(relaxed = true)
     private val scheduleEngine = ScheduleEngine()
     private val useCase = ReconcileScheduledSessionUseCase(
         sessionRepository,
         scheduleRepository,
         scheduleEngine,
-        workScheduler
+        workScheduler,
+        sessionRuntimeController
     )
 
     private val now = LocalDateTime.of(2026, 10, 12, 21, 0) // Monday 21:00
@@ -69,6 +72,7 @@ class ReconcileScheduledSessionUseCaseTest {
 
         assertEquals(ReconcileScheduledSessionUseCase.Result.Extended(windowEnd), useCase(now))
         coVerify { sessionRepository.extendSession(3L, windowEnd) }
+        io.mockk.verify { sessionRuntimeController.refreshMonotonicDeadline(17L * 60L * 60L * 1000L) }
         coVerify { workScheduler.scheduleSessionTimers(windowEnd) }
     }
 

@@ -103,6 +103,19 @@ class PreferencesSessionEnforcementStateStore @Inject constructor(
     override fun privateDnsActiveFlow(): StateFlow<Boolean> = _privateDnsActiveFlow.asStateFlow()
 
     override fun anchorMonotonicDeadline(durationMillis: Long, nowElapsedMs: Long, bootCount: Int) {
+        val storedBoot = preferences.getInt(KEY_MONOTONIC_BOOT_COUNT, -1)
+        val existingDeadline = preferences.getLong(KEY_MONOTONIC_DEADLINE_ELAPSED, 0L)
+        if (bootCount >= 0 && storedBoot == bootCount && existingDeadline > nowElapsedMs) {
+            return
+        }
+        writeMonotonicDeadline(durationMillis, nowElapsedMs, bootCount)
+    }
+
+    override fun refreshMonotonicDeadline(durationMillis: Long, nowElapsedMs: Long, bootCount: Int) {
+        writeMonotonicDeadline(durationMillis, nowElapsedMs, bootCount)
+    }
+
+    private fun writeMonotonicDeadline(durationMillis: Long, nowElapsedMs: Long, bootCount: Int) {
         val deadlineElapsed = nowElapsedMs + durationMillis.coerceAtLeast(0L)
         preferences.edit()
             .putLong(KEY_MONOTONIC_DEADLINE_ELAPSED, deadlineElapsed)

@@ -20,6 +20,7 @@ import dagger.assisted.AssistedInject
 import dagger.hilt.android.EntryPointAccessors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 
@@ -58,10 +59,34 @@ class SessionTimerWorker @AssistedInject constructor(
                     }
                     PermissionWatchdogService.postCriticalRepairNotification(context)
                 }
+                val afterForeground = sessionRepository.getActiveSessionSync()
+                if (afterForeground == null) {
+                    notificationManager.cancelNotification()
+                    return@withContext Result.success()
+                }
+                if (afterForeground.expiresAt <= System.currentTimeMillis()) {
+                    deactivateSessionUseCase(afterForeground.id, SessionStatus.COMPLETED)
+                    notificationManager.cancelNotification()
+                    return@withContext Result.success()
+                }
                 notificationManager.updateNotification(decision.remainingMillis)
 
                 // Recover VPN or Watchdog if background start failed earlier (Worker holds FGS exemption now).
                 com.focuslock.data.session.SessionRuntimeController.retryActiveServicesIfNeeded(context)
+                com.focuslock.data.session.SessionRuntimeController.sessionLifecycleMutex.withLock {
+                    val afterRetry = sessionRepository.getActiveSessionSync()
+                    if (afterRetry == null) {
+                        context.stopService(android.content.Intent(context, com.focuslock.service.vpn.FocusVpnService::class.java))
+                        PermissionWatchdogService.stop(context)
+                        notificationManager.cancelNotification()
+                        return@withContext Result.success()
+                    }
+                    if (afterRetry.expiresAt <= System.currentTimeMillis()) {
+                        deactivateSessionUseCase(afterRetry.id, SessionStatus.COMPLETED)
+                        notificationManager.cancelNotification()
+                        return@withContext Result.success()
+                    }
+                }
 
                 val allCriticalOk = PermissionChecker.areAllCriticalPermissionsGranted(context)
                 val overlayOk = PermissionChecker.isOverlayPermissionGranted(context)

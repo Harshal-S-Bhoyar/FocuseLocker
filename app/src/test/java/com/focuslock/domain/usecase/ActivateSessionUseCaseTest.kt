@@ -141,6 +141,8 @@ class ActivateSessionUseCaseTest {
 
         assertTrue(result is ActivationResult.Failed)
         coVerify(exactly = 0) { sessionRepository.startSessionIfNoneActive(any(), any(), any()) }
+        coVerify(exactly = 0) { workScheduler.cancelSessionTimers() }
+        coVerify(exactly = 0) { runtimeController.stopRuntime() }
     }
 
     @Test
