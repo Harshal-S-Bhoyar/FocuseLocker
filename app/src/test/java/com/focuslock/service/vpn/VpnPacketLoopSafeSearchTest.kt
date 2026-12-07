@@ -150,8 +150,8 @@ class VpnPacketLoopSafeSearchTest {
                 0, 0, 1, 44,
                 0, cnameTarget.size.toByte()
             ) + cnameTarget
-            val aRr = byteArrayOf(
-                0xC0.toByte(), 0x0C, 0, 1, 0, 1,
+            val aRr = cnameTarget + byteArrayOf(
+                0, 1, 0, 1,
                 0, 0, 1, 44,
                 0, 4,
                 216.toByte(), 239.toByte(), 38.toByte(), 120.toByte()

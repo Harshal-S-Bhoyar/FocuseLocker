@@ -25,10 +25,12 @@ class BootstrapDns(
     override fun lookup(hostname: String): List<InetAddress> {
         // Fast-path known DoH endpoints to avoid UDP bootstrap loop
         if (nextDnsHostname != null && (hostname == nextDnsHostname || hostname.endsWith(".$nextDnsHostname"))) {
-            return parseAddressList(com.focuslock.BuildConfig.NEXTDNS_FASTPATH_IPS)
+            val fastPath = parseAddressList(com.focuslock.BuildConfig.NEXTDNS_FASTPATH_IPS)
+            if (fastPath.isNotEmpty()) return fastPath
         }
         if (fallbackDnsHostname != null && (hostname == fallbackDnsHostname || hostname.endsWith(".$fallbackDnsHostname"))) {
-            return parseAddressList(com.focuslock.BuildConfig.ADGUARD_FASTPATH_IPS)
+            val fastPath = parseAddressList(com.focuslock.BuildConfig.ADGUARD_FASTPATH_IPS)
+            if (fastPath.isNotEmpty()) return fastPath
         }
 
         val cached = cache[hostname]
@@ -66,7 +68,78 @@ class BootstrapDns(
     }
 
     private fun parseAddressList(rawCsv: String): List<InetAddress> =
-        rawCsv.split(",").mapNotNull { runCatching { InetAddress.getByName(it.trim()) }.getOrNull() }
+        rawCsv.split(",").mapNotNull { parseNumericIp(it.trim()) }
+
+    // ponytail: manual IPv4/IPv6 byte parser instead of android.net.InetAddresses (API 29+) to support minSdk 26 without DNS lookups
+    private fun parseNumericIp(token: String): InetAddress? {
+        if (token.isEmpty()) return null
+        if (':' !in token) return parseIpv4Bytes(token)?.let { InetAddress.getByAddress(it) }
+        return parseIpv6Bytes(token)?.let { InetAddress.getByAddress(it) }
+    }
+
+    private fun parseIpv4Bytes(token: String): ByteArray? {
+        val parts = token.split('.')
+        if (parts.size != 4) return null
+        val bytes = ByteArray(4)
+        for (i in 0..3) {
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3 || !part.all { it in '0'..'9' }) return null
+            val value = part.toIntOrNull() ?: return null
+            if (value !in 0..255) return null
+            bytes[i] = value.toByte()
+        }
+        return bytes
+    }
+
+    private fun parseIpv6Bytes(token: String): ByteArray? {
+        val halves = token.split("::")
+        if (halves.size > 2) return null
+        val hasCompression = halves.size == 2
+        val left = if (halves[0].isEmpty()) emptyList() else halves[0].split(':')
+        val right = if (hasCompression && halves[1].isNotEmpty()) halves[1].split(':') else emptyList()
+        if (hasCompression && halves[1].isEmpty() && token.endsWith("::") && token != "::" && halves[0].isEmpty()) return null
+
+        val lastGroup = if (hasCompression) right.lastOrNull() ?: left.lastOrNull() else left.lastOrNull()
+        val tailIpv4 = if (lastGroup != null && '.' in lastGroup) {
+            parseIpv4Bytes(lastGroup) ?: return null
+        } else {
+            null
+        }
+
+        val leftHexCount = if (!hasCompression && tailIpv4 != null) left.size - 1 else left.size
+        val rightHexCount = if (hasCompression && tailIpv4 != null && right.isNotEmpty()) right.size - 1 else right.size
+        if (hasCompression && tailIpv4 != null && right.isEmpty()) return null
+
+        val totalHextets = leftHexCount + rightHexCount + if (tailIpv4 != null) 2 else 0
+        if (hasCompression && totalHextets >= 8) return null
+        if (!hasCompression && totalHextets != 8) return null
+
+        val bytes = ByteArray(16)
+        var out = 0
+        for (i in 0 until leftHexCount) {
+            val v = parseHextet(left[i]) ?: return null
+            bytes[out++] = (v shr 8).toByte()
+            bytes[out++] = v.toByte()
+        }
+        if (hasCompression) {
+            out += (8 - totalHextets) * 2
+        }
+        for (i in 0 until rightHexCount) {
+            val v = parseHextet(right[i]) ?: return null
+            bytes[out++] = (v shr 8).toByte()
+            bytes[out++] = v.toByte()
+        }
+        if (tailIpv4 != null) {
+            tailIpv4.copyInto(bytes, out)
+        }
+        return bytes
+    }
+
+    private fun parseHextet(group: String): Int? {
+        if (group.isEmpty() || group.length > 4) return null
+        if (!group.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+        return group.toInt(16)
+    }
 
     private fun resolveRawUdp(hostname: String, dnsServerIp: String): List<InetAddress> {
         var socket: DatagramSocket? = null

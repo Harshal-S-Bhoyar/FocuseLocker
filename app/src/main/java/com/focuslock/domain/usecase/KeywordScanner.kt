@@ -47,7 +47,7 @@ class KeywordScanner @Inject constructor(
     fun rebuild(keywords: List<String>) {
         val normalizedKeywords = normalizeKeywords(keywords)
         val nextVersion = (snapshotRef.get()?.version ?: 0L) + 1L
-        snapshotRef.set(buildSnapshot(keywords, normalizedKeywords, nextVersion))
+        snapshotRef.set(buildSnapshot(normalizedKeywords, nextVersion))
     }
 
     /**
@@ -62,7 +62,7 @@ class KeywordScanner @Inject constructor(
             return current.version
         }
         val nextVersion = (current?.version ?: 0L) + 1L
-        snapshotRef.set(buildSnapshot(keywords, normalizedKeywords, nextVersion))
+        snapshotRef.set(buildSnapshot(normalizedKeywords, nextVersion))
         return nextVersion
     }
 
@@ -73,7 +73,6 @@ class KeywordScanner @Inject constructor(
             .sorted()
 
     private fun buildSnapshot(
-        keywords: List<String>,
         normalizedKeywords: List<String>,
         version: Long
     ): ScannerSnapshot {

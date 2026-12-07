@@ -56,10 +56,16 @@ class SmartScanUseCaseTest {
 
     @Test
     fun `invoke with cached CLEAN_CACHE returns Clean`() = runTest {
+        every { keywordScanner.scan(any()) } returns null
+        every { keywordScanner.currentNormalizedKeywords() } returns listOf("casino")
+        coEvery { blockingRepository.getCachedDomainStatus("seed.com") } returns null
+        coEvery { fetcher.fetchPageSignals("seed.com") } returns FetchOutcome.Success(mapOf("title" to "News"))
+        assertEquals(SmartScanResult.Clean, useCase("seed.com", listOf("casino")))
+
         coEvery { blockingRepository.getCachedDomainStatus("example.com") } returns "CLEAN_CACHE"
-        
         val result = useCase("example.com", listOf("casino"))
         assertEquals(SmartScanResult.Clean, result)
+        coVerify(exactly = 0) { fetcher.fetchPageSignals("example.com") }
     }
 
     @Test
@@ -349,6 +355,56 @@ class SmartScanUseCaseTest {
         val second = realUseCase("https://split.example.com", listOf("poker"), listOf("GAMING"), persistCleanCache = false)
         assertTrue(second is SmartScanResult.Blocked)
         assertEquals("poker", (second as SmartScanResult.Blocked).keyword)
+    }
+
+    @Test
+    fun `default persistent clean cache does not bypass poker scan after clean casino scan`() = runTest {
+        val realScanner = KeywordScanner(object : com.focuslock.domain.repository.SynonymRepository {
+            override fun getSynonyms(): Map<String, List<String>> = emptyMap()
+        })
+        val realUseCase = SmartScanUseCase(fetcher, blockingRepository, realScanner)
+        var persistedStatus: String? = null
+
+        coEvery { blockingRepository.getCachedDomainStatus("split-persist.example.com", listOf("GAMING")) } answers { persistedStatus }
+        coEvery { blockingRepository.addAutoBlockedDomain("split-persist.example.com", any(), any(), any()) } answers {
+            persistedStatus = thirdArg()
+        }
+        coEvery { fetcher.fetchPageSignals("https://split-persist.example.com") } returns FetchOutcome.Success(
+            mapOf("page_title" to "Poker strategy guide")
+        )
+
+        val first = realUseCase("https://split-persist.example.com", listOf("casino"), listOf("GAMING"))
+        assertEquals(SmartScanResult.Clean, first)
+        assertEquals("CLEAN_CACHE", persistedStatus)
+
+        val second = realUseCase("https://split-persist.example.com", listOf("poker"), listOf("GAMING"))
+        assertTrue(second is SmartScanResult.Blocked)
+        assertEquals("poker", (second as SmartScanResult.Blocked).keyword)
+        assertEquals("PERMANENT", persistedStatus)
+        coVerify(atLeast = 1) { blockingRepository.clearCleanCache() }
+    }
+
+    @Test
+    fun `null clean keyword snapshot never reuses pre-existing CLEAN_CACHE row`() = runTest {
+        val realScanner = KeywordScanner(object : com.focuslock.domain.repository.SynonymRepository {
+            override fun getSynonyms(): Map<String, List<String>> = emptyMap()
+        })
+        val realUseCase = SmartScanUseCase(fetcher, blockingRepository, realScanner)
+        var persistedStatus: String? = "CLEAN_CACHE"
+
+        coEvery { blockingRepository.getCachedDomainStatus("cold-start.example.com", listOf("GAMING")) } answers { persistedStatus }
+        coEvery { blockingRepository.clearCleanCache() } answers { persistedStatus = null }
+        coEvery { blockingRepository.addAutoBlockedDomain("cold-start.example.com", any(), any(), any()) } answers {
+            persistedStatus = thirdArg()
+        }
+        coEvery { fetcher.fetchPageSignals("https://cold-start.example.com") } returns FetchOutcome.Success(
+            mapOf("page_title" to "Poker tournament")
+        )
+
+        val result = realUseCase("https://cold-start.example.com", listOf("poker"), listOf("GAMING"))
+        assertTrue(result is SmartScanResult.Blocked)
+        assertEquals("poker", (result as SmartScanResult.Blocked).keyword)
+        assertEquals("PERMANENT", persistedStatus)
     }
 
     @Test

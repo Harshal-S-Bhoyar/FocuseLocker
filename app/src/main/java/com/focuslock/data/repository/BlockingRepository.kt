@@ -133,6 +133,10 @@ class BlockingRepository @Inject constructor(
         return@withContext domainDao.findActiveDomainByCategories(domain, scopedKeys)?.blockStatus
     }
 
+    suspend fun clearCleanCache() = withContext(Dispatchers.IO) {
+        domainDao.clearCleanCache()
+    }
+
     suspend fun addAutoBlockedDomain(domain: String, keyword: String, blockStatus: String, expiresAt: Long?) = withContext(Dispatchers.IO) {
         domainDao.upsertAutoBlockedDomain(
             BlockedDomainEntity(

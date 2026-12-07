@@ -35,12 +35,21 @@ class SmartScanUseCase @Inject constructor(
     private val memoryCache = SimpleLruCache<CacheKey, CacheEntry>(512)
     private val policyEpoch = AtomicLong(0L)
     private val policyMutex = Mutex()
+    // ponytail: scopes DB CLEAN_CACHE to the active keyword snapshot without changing DB schema.
+    @Volatile
+    private var activeCleanKeywords: List<String>? = null
 
     suspend fun clearCache() {
         policyMutex.withLock {
             policyEpoch.incrementAndGet()
             memoryCache.clear()
+            activeCleanKeywords = null
         }
+    }
+
+    // ponytail: shares policyMutex so session invalidation cannot race an in-flight DB auto-block write.
+    suspend fun <T> withPolicyLock(block: () -> T): T = policyMutex.withLock {
+        block()
     }
 
     private fun canonicalizeTerms(terms: List<String>, lowercase: Boolean): List<String> =
@@ -95,7 +104,8 @@ class SmartScanUseCase @Inject constructor(
                 return result
             }
             "CLEAN_CACHE" -> {
-                if (persistCleanCache) {
+                val cachedKeywords = activeCleanKeywords
+                if (persistCleanCache && cachedKeywords != null && cachedKeywords == canonicalKeywords) {
                     if (policyEpoch.get() == scanEpoch) {
                         memoryCache.put(memCacheKey, CacheEntry(SmartScanResult.Clean, System.currentTimeMillis()))
                     }
@@ -169,7 +179,13 @@ class SmartScanUseCase @Inject constructor(
                             status = "CLEAN_CACHE",
                             expiresAt = expiresAt,
                             canCommit = { !isPolicyStale() && shouldCommit() },
+                            beforePersist = {
+                                if (activeCleanKeywords != canonicalKeywords) {
+                                    blockingRepository.clearCleanCache()
+                                }
+                            },
                             onCommitted = {
+                                activeCleanKeywords = canonicalKeywords
                                 memoryCache.put(memCacheKey, CacheEntry(SmartScanResult.Clean, System.currentTimeMillis()))
                             }
                         )
@@ -196,10 +212,12 @@ class SmartScanUseCase @Inject constructor(
         status: String,
         expiresAt: Long?,
         canCommit: () -> Boolean,
+        beforePersist: (suspend () -> Unit)? = null,
         onCommitted: () -> Unit
     ): PersistOutcome = policyMutex.withLock {
         if (!canCommit()) return@withLock PersistOutcome.POLICY_CHANGED
         try {
+            beforePersist?.invoke()
             blockingRepository.addAutoBlockedDomain(domain, keyword, status, expiresAt)
             if (canCommit()) {
                 onCommitted()

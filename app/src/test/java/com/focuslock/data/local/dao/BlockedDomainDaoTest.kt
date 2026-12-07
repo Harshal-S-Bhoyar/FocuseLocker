@@ -176,6 +176,9 @@ class BlockedDomainDaoTest {
         val curatedRow = domainDao.findByDomainAnyExpiry("reddit.com")!!
         assertEquals("SOCIAL_MEDIA", curatedRow.categoryKey)
         assertEquals(false, curatedRow.isAutoBlocked)
+        assertEquals("PERMANENT", curatedRow.blockStatus)
+        assertEquals(null, curatedRow.expiresAt)
+        assertEquals(null, curatedRow.matchedKeyword)
 
         domainDao.insertDomain(
             BlockedDomainEntity(
@@ -237,5 +240,47 @@ class BlockedDomainDaoTest {
         assertEquals("PERMANENT", row.blockStatus)
         assertEquals("feed", row.matchedKeyword)
         assertEquals(listOf("reddit.com"), domainDao.getAutoBlockedDomainListFlow().first())
+    }
+
+    @Test
+    fun `upsertAutoBlockedDomain rejects CLEAN_CACHE when stored row is PERMANENT and allows unknown clean insert`() = runBlocking {
+        categoryDao.insertCategory(BlockedCategoryEntity(categoryKey = "AUTO_BLOCKED", isActive = true))
+
+        domainDao.upsertAutoBlockedDomain(
+            BlockedDomainEntity(
+                domain = "clean.test",
+                categoryKey = "AUTO_BLOCKED",
+                isAutoBlocked = true,
+                matchedKeyword = "",
+                blockStatus = "CLEAN_CACHE",
+                expiresAt = 99_999L
+            )
+        )
+        assertEquals("CLEAN_CACHE", domainDao.findByDomainAnyExpiry("clean.test")?.blockStatus)
+
+        domainDao.upsertAutoBlockedDomain(
+            BlockedDomainEntity(
+                domain = "perm.test",
+                categoryKey = "AUTO_BLOCKED",
+                isAutoBlocked = true,
+                matchedKeyword = "gambling",
+                blockStatus = "PERMANENT",
+                expiresAt = null
+            )
+        )
+        domainDao.upsertAutoBlockedDomain(
+            BlockedDomainEntity(
+                domain = "perm.test",
+                categoryKey = "AUTO_BLOCKED",
+                isAutoBlocked = true,
+                matchedKeyword = "",
+                blockStatus = "CLEAN_CACHE",
+                expiresAt = 99_999L
+            )
+        )
+        val row = domainDao.findByDomainAnyExpiry("perm.test")!!
+        assertEquals("PERMANENT", row.blockStatus)
+        assertEquals("gambling", row.matchedKeyword)
+        assertEquals(null, row.expiresAt)
     }
 }

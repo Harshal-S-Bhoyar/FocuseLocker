@@ -694,6 +694,72 @@ class FocusVpnServiceTest {
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
+    fun `observeAutoBlockedDomains clears pending block when alice_github_io is inserted then removed before collector resumes`() = runTest {
+        val stateStore = mockk<SessionEnforcementStateStore>(relaxed = true)
+        val smartScanUseCase = mockk<SmartScanUseCase>()
+        val keywordScanner = mockk<KeywordScanner>()
+        val blockingRepository = mockk<com.focuslock.data.repository.BlockingRepository>()
+        val repoFlow = kotlinx.coroutines.flow.MutableSharedFlow<List<String>>(replay = 1, extraBufferCapacity = 16)
+        repoFlow.tryEmit(listOf("a.example.com"))
+
+        every { blockingRepository.getAutoBlockedDomainsFlow() } returns repoFlow
+        every { stateStore.isBrowserForeground() } returns true
+        every { keywordScanner.isReady() } returns true
+        coEvery { smartScanUseCase(any(), any(), any(), any(), any()) } returns SmartScanResult.Blocked("casino", "page_title")
+
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        FocusVpnService::class.java.getDeclaredField("serviceScope").apply {
+            isAccessible = true
+            set(vpnService, CoroutineScope(SupervisorJob() + dispatcher))
+        }
+        FocusVpnService::class.java.getDeclaredField("blockingRepository").apply {
+            isAccessible = true
+            set(vpnService, blockingRepository)
+        }
+        FocusVpnService::class.java.getDeclaredField("sessionEnforcementStateStore").apply {
+            isAccessible = true
+            set(vpnService, stateStore)
+        }
+        FocusVpnService::class.java.getDeclaredField("smartScanUseCase").apply {
+            isAccessible = true
+            set(vpnService, smartScanUseCase)
+        }
+        FocusVpnService::class.java.getDeclaredField("keywordScanner").apply {
+            isAccessible = true
+            set(vpnService, keywordScanner)
+        }
+        FocusVpnService::class.java.getDeclaredField("activeKeywords").apply {
+            isAccessible = true
+            set(vpnService, listOf("casino"))
+        }
+        FocusVpnService::class.java.getDeclaredField("isSessionEnforcing").apply {
+            isAccessible = true
+            set(vpnService, true)
+        }
+        val pm = vpnService.getSystemService(Context.POWER_SERVICE) as PowerManager
+        shadowOf(pm).setIsInteractive(true)
+
+        FocusVpnService::class.java.getDeclaredMethod("observeAutoBlockedDomains").apply {
+            isAccessible = true
+        }.invoke(vpnService)
+        dispatcher.scheduler.runCurrent()
+
+        vpnService.maybeScheduleSmartScan("alice.github.io", 1)
+        testScheduler.advanceUntilIdle()
+        assertTrue(vpnService.isDomainOrParentBlocked("alice.github.io"))
+
+        // Insert then remove before collector resumes
+        assertTrue(repoFlow.tryEmit(listOf("a.example.com", "alice.github.io")))
+        assertTrue(repoFlow.tryEmit(listOf("a.example.com")))
+        testScheduler.advanceUntilIdle()
+
+        val pendingField = FocusVpnService::class.java.getDeclaredField("pendingAutoBlockedDomains").apply { isAccessible = true }
+        assertFalse((pendingField.get(vpnService) as Set<*>).contains("alice.github.io"))
+        assertFalse(vpnService.isDomainOrParentBlocked("alice.github.io"))
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
     fun `launchPacketLoop does not recover after deliberate stopVpn`() = runTest {
         mockkObject(PermissionChecker)
         every { PermissionChecker.isVpnPermissionGranted(any()) } returns true
@@ -735,5 +801,263 @@ class FocusVpnServiceTest {
 
         assertEquals(0, recoverCount.get())
         coVerify(exactly = 0) { sessionRepo.hasActiveSession() }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun `session transition removes visible fallback overlay and avoids mixed policy snapshot`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val spyService = spyk(vpnService, recordPrivateCalls = true)
+        val wm = mockk<WindowManager>(relaxed = true)
+        every { spyService.getSystemService(WindowManager::class.java) } returns wm
+        every { spyService["startVpn"]() } returns Unit
+
+        val sessionFlow = MutableStateFlow<com.focuslock.domain.model.Session?>(
+            com.focuslock.domain.model.Session(
+                id = 1L,
+                status = com.focuslock.domain.model.SessionStatus.ACTIVE,
+                startedAt = 100L,
+                expiresAt = 10_000L,
+                unlockedEarly = false,
+                unlockRequestedAt = null,
+                createdAt = 100L,
+                selectedCategoryKeys = listOf("GAMBLING")
+            )
+        )
+        val gamblingFlow = MutableStateFlow(listOf("bet.example"))
+        val socialFlow = MutableStateFlow<List<String>?>(null)
+
+        val sessionRepo = mockk<com.focuslock.data.repository.SessionRepository>()
+        val blockingRepo = mockk<com.focuslock.data.repository.BlockingRepository>(relaxed = true)
+        every { sessionRepo.getActiveSession() } returns sessionFlow
+        every { blockingRepo.getDomainsByCategoriesFlow(listOf("GAMBLING")) } returns gamblingFlow
+        every { blockingRepo.getDomainsByCategoriesFlow(listOf("SOCIAL_MEDIA")) } returns
+            kotlinx.coroutines.flow.flow {
+                var emitted: List<String>? = null
+                while (emitted == null) {
+                    emitted = socialFlow.value
+                    if (emitted == null) delay(10)
+                }
+                emit(emitted)
+            }
+
+        FocusVpnService::class.java.getDeclaredField("serviceScope").apply {
+            isAccessible = true
+            set(spyService, CoroutineScope(SupervisorJob() + dispatcher))
+        }
+        FocusVpnService::class.java.getDeclaredField("sessionRepository").apply {
+            isAccessible = true
+            set(spyService, sessionRepo)
+        }
+        FocusVpnService::class.java.getDeclaredField("blockingRepository").apply {
+            isAccessible = true
+            set(spyService, blockingRepo)
+        }
+
+        FocusVpnService::class.java.getDeclaredMethod("observeSessionAndCuratedDomains").apply {
+            isAccessible = true
+        }.invoke(spyService)
+        dispatcher.scheduler.runCurrent()
+
+        assertTrue(spyService.isDomainOrParentBlocked("bet.example"))
+
+        val overlayView = android.view.View(ApplicationProvider.getApplicationContext())
+        FocusVpnService::class.java.getDeclaredField("fallbackOverlayView").apply {
+            isAccessible = true
+            set(spyService, overlayView)
+        }
+
+        // Switch to session 2 while its curated domains are still loading: session 1's complete snapshot stays intact.
+        sessionFlow.value = com.focuslock.domain.model.Session(
+            id = 2L,
+            status = com.focuslock.domain.model.SessionStatus.ACTIVE,
+            startedAt = 200L,
+            expiresAt = 20_000L,
+            unlockedEarly = false,
+            unlockRequestedAt = null,
+            createdAt = 200L,
+            selectedCategoryKeys = listOf("SOCIAL_MEDIA")
+        )
+        dispatcher.scheduler.runCurrent()
+
+        val sessionIdField = FocusVpnService::class.java.getDeclaredField("activeSessionId").apply { isAccessible = true }
+        val categoryKeysField = FocusVpnService::class.java.getDeclaredField("activeCategoryKeys").apply { isAccessible = true }
+        assertEquals(1L, sessionIdField.get(spyService))
+        assertEquals(listOf("GAMBLING"), categoryKeysField.get(spyService))
+        assertTrue(spyService.isDomainOrParentBlocked("bet.example"))
+
+        // Once session 2 domains arrive, session 2's snapshot publishes atomically and old fallback overlay is removed.
+        socialFlow.value = listOf("social.example")
+        dispatcher.scheduler.advanceTimeBy(20)
+        dispatcher.scheduler.runCurrent()
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+
+        assertEquals(2L, sessionIdField.get(spyService))
+        assertEquals(listOf("SOCIAL_MEDIA"), categoryKeysField.get(spyService))
+        assertFalse(spyService.isDomainOrParentBlocked("bet.example"))
+        assertTrue(spyService.isDomainOrParentBlocked("social.example"))
+        verify(exactly = 1) { wm.removeView(overlayView) }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun `startup does not invoke startVpn until curated, auto-blocked, and keyword sources all emit`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val spyService = spyk(vpnService, recordPrivateCalls = true)
+        var startVpnCalls = 0
+        every { spyService["startVpn"]() } answers {
+            startVpnCalls++
+            Unit
+        }
+
+        val sessionFlow = MutableStateFlow<com.focuslock.domain.model.Session?>(
+            com.focuslock.domain.model.Session(
+                id = 10L,
+                status = com.focuslock.domain.model.SessionStatus.ACTIVE,
+                startedAt = 100L,
+                expiresAt = 10_000L,
+                unlockedEarly = false,
+                unlockRequestedAt = null,
+                createdAt = 100L,
+                selectedCategoryKeys = emptyList()
+            )
+        )
+        val autoFlow = kotlinx.coroutines.flow.MutableSharedFlow<List<String>>(replay = 0)
+        val kwFlow = kotlinx.coroutines.flow.MutableSharedFlow<List<String>>(replay = 0)
+
+        val sessionRepo = mockk<com.focuslock.data.repository.SessionRepository>()
+        val blockingRepo = mockk<com.focuslock.data.repository.BlockingRepository>(relaxed = true)
+        val getKeywordsUseCase = mockk<com.focuslock.domain.usecase.GetActiveKeywordsUseCase>()
+        val scanner = KeywordScanner(object : com.focuslock.domain.repository.SynonymRepository {
+            override fun getSynonyms(): Map<String, List<String>> = emptyMap()
+        })
+
+        every { sessionRepo.getActiveSession() } returns sessionFlow
+        every { blockingRepo.getAutoBlockedDomainsFlow() } returns autoFlow
+        every { getKeywordsUseCase.invoke() } returns kwFlow
+
+        FocusVpnService::class.java.getDeclaredField("serviceScope").apply {
+            isAccessible = true
+            set(spyService, CoroutineScope(SupervisorJob() + dispatcher))
+        }
+        FocusVpnService::class.java.getDeclaredField("sessionRepository").apply {
+            isAccessible = true
+            set(spyService, sessionRepo)
+        }
+        FocusVpnService::class.java.getDeclaredField("blockingRepository").apply {
+            isAccessible = true
+            set(spyService, blockingRepo)
+        }
+        FocusVpnService::class.java.getDeclaredField("getActiveKeywordsUseCase").apply {
+            isAccessible = true
+            set(spyService, getKeywordsUseCase)
+        }
+        FocusVpnService::class.java.getDeclaredField("keywordScanner").apply {
+            isAccessible = true
+            set(spyService, scanner)
+        }
+
+        FocusVpnService::class.java.getDeclaredMethod("observeSessionAndCuratedDomains").apply { isAccessible = true }.invoke(spyService)
+        FocusVpnService::class.java.getDeclaredMethod("observeAutoBlockedDomains").apply { isAccessible = true }.invoke(spyService)
+        FocusVpnService::class.java.getDeclaredMethod("observeActiveKeywords").apply { isAccessible = true }.invoke(spyService)
+        dispatcher.scheduler.runCurrent()
+
+        // Only curated emitted (empty category list) -> not ready yet
+        assertEquals(0, startVpnCalls)
+
+        // Auto-blocked emits empty -> still waiting for keywords
+        autoFlow.emit(emptyList())
+        dispatcher.scheduler.runCurrent()
+        assertEquals(0, startVpnCalls)
+
+        // Keywords emit empty -> all 3 sources ready -> startVpn runs
+        kwFlow.emit(emptyList())
+        dispatcher.scheduler.runCurrent()
+        assertEquals(1, startVpnCalls)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.UPSIDE_DOWN_CAKE])
+    fun `private dns poll discards stale result on concurrent callback and ignores invalidated monitor`() = runTest {
+        mockkObject(PermissionChecker)
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val cm = mockk<ConnectivityManager>(relaxed = true)
+        val stateStore = mockk<SessionEnforcementStateStore>(relaxed = true)
+        val net = mockk<Network>()
+        val propsFalse = mockk<LinkProperties>()
+        every { propsFalse.isPrivateDnsActive } returns false
+        val callbackSlot = slot<ConnectivityManager.NetworkCallback>()
+        every { cm.registerNetworkCallback(any<NetworkRequest>(), capture(callbackSlot)) } returns Unit
+
+        val spyService = spyk(vpnService)
+        every { spyService.getSystemService(ConnectivityManager::class.java) } returns cm
+        FocusVpnService::class.java.getDeclaredField("serviceScope").apply {
+            isAccessible = true
+            set(spyService, CoroutineScope(SupervisorJob() + dispatcher))
+        }
+        FocusVpnService::class.java.getDeclaredField("sessionEnforcementStateStore").apply {
+            isAccessible = true
+            set(spyService, stateStore)
+        }
+        FocusVpnService::class.java.getDeclaredField("isSessionEnforcing").apply {
+            isAccessible = true
+            set(spyService, true)
+        }
+
+        every { PermissionChecker.isPrivateDnsActive(any()) } answers {
+            // Simulate callback updating networkPrivateDnsStates while poll is reading PermissionChecker
+            callbackSlot.captured.onLinkPropertiesChanged(net, propsFalse)
+            true
+        }
+
+        spyService.registerPrivateDnsMonitor()
+        dispatcher.scheduler.advanceTimeBy(30_000L)
+        dispatcher.scheduler.runCurrent()
+
+        // Callback published false; stale poll returning true must be discarded
+        verify(exactly = 1) { stateStore.setPrivateDnsActive(false) }
+        verify(exactly = 0) { stateStore.setPrivateDnsActive(true) }
+
+        // After teardown, callbacks from old monitor must not update or publish
+        spyService.onDestroy()
+        clearMocks(stateStore, recordedCalls = true, answers = false)
+        val propsTrue = mockk<LinkProperties>()
+        every { propsTrue.isPrivateDnsActive } returns true
+        callbackSlot.captured.onLinkPropertiesChanged(net, propsTrue)
+        verify(exactly = 0) { stateStore.setPrivateDnsActive(any()) }
+    }
+
+    @Test
+    fun `recordPendingAutoBlock rejects mismatched session generation and keyword revision`() {
+        FocusVpnService::class.java.getDeclaredField("isSessionEnforcing").apply {
+            isAccessible = true
+            set(vpnService, true)
+        }
+        val genField = FocusVpnService::class.java.getDeclaredField("sessionGeneration").apply { isAccessible = true }
+        val revField = FocusVpnService::class.java.getDeclaredField("keywordRevision").apply { isAccessible = true }
+        val gen = genField.get(vpnService) as java.util.concurrent.atomic.AtomicLong
+        val rev = revField.get(vpnService) as java.util.concurrent.atomic.AtomicLong
+        gen.set(3L)
+        rev.set(5L)
+
+        val recordMethod = FocusVpnService::class.java.getDeclaredMethod(
+            "recordPendingAutoBlock",
+            String::class.java,
+            Long::class.javaPrimitiveType,
+            Long::class.javaPrimitiveType
+        ).apply { isAccessible = true }
+
+        // Stale generation -> rejected
+        recordMethod.invoke(vpnService, "stale-gen.example", 2L, 5L)
+        assertFalse(vpnService.isDomainOrParentBlocked("stale-gen.example"))
+
+        // Stale keyword revision -> rejected
+        recordMethod.invoke(vpnService, "stale-rev.example", 3L, 4L)
+        assertFalse(vpnService.isDomainOrParentBlocked("stale-rev.example"))
+
+        // Matching generation and revision -> accepted
+        recordMethod.invoke(vpnService, "current.example", 3L, 5L)
+        assertTrue(vpnService.isDomainOrParentBlocked("current.example"))
     }
 }
