@@ -443,14 +443,15 @@ class PermissionWatchdogService : Service() {
             stateStore?.clearRepairGrace()
         }
 
-        dispatchDecision(decision, nowElapsedMs, effectiveRemaining.coerceAtLeast(0L))
+        dispatchDecision(decision, nowElapsedMs, effectiveRemaining.coerceAtLeast(0L), singleShotFallbackPkg != null)
         return true
     }
 
     private fun dispatchDecision(
         decision: ForegroundPolicyEvaluator.ForegroundDecision,
         nowElapsedMs: Long,
-        remainingMillis: Long
+        remainingMillis: Long,
+        usedFallbackCandidate: Boolean = false
     ) {
         if (decision.shouldStartEnforcementOverlay) {
             PermissionEnforcementService.start(this)
@@ -475,6 +476,9 @@ class PermissionWatchdogService : Service() {
             ) {
                 lastOverlayLaunchMs = nowElapsedMs
             } else {
+                if (usedFallbackCandidate) {
+                    needsFallbackCheck = true
+                }
                 postCriticalRepairNotification(this)
             }
         }

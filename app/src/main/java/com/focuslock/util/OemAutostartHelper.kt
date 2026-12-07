@@ -85,7 +85,7 @@ object OemAutostartHelper {
         return intents
     }
 
-    fun openAutostartSettings(context: Context) {
+    fun openAutostartSettings(context: Context): Boolean {
         val intents = getAutostartIntentsList(context)
         for (intent in intents) {
             try {
@@ -94,24 +94,26 @@ object OemAutostartHelper {
                 }
                 Timber.d("OemAutostartHelper: Resolved autostart intent for ${Build.MANUFACTURER}. Launching: ${intent.component}")
                 context.startActivity(intent)
-                return
+                return true
             } catch (e: Exception) {
                 Timber.e(e, "OemAutostartHelper: Failed to open autostart settings for ${intent.component}")
             }
         }
         Timber.d("OemAutostartHelper: No specific autostart intent worked for ${Build.MANUFACTURER}. Falling back to App Settings.")
-        openAppSettings(context)
+        return openAppSettings(context)
     }
 
-    private fun openAppSettings(context: Context) {
-        try {
+    private fun openAppSettings(context: Context): Boolean {
+        return try {
             val intent = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
             intent.data = android.net.Uri.parse("package:${context.packageName}")
             intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
             context.startActivity(intent)
             Timber.d("OemAutostartHelper: Opened Application Details Settings.")
+            true
         } catch (e: Exception) {
             Timber.e(e, "OemAutostartHelper: Failed to open Application Details Settings.")
+            false
         }
     }
 }

@@ -136,7 +136,7 @@ class PermissionRepairActivity : ComponentActivity() {
         stateStore?.setRepairUiForeground(false)
         stateStore?.clearRepairGrace()
         if (stateStore?.isSessionActive() == true) {
-            SessionRuntimeController.retryVpnIfPermitted(this)
+            SessionRuntimeController.retryActiveServicesIfNeeded(this)
         }
         // MainActivity routes to the active session or category selection on its own.
         startActivity(
