@@ -273,6 +273,53 @@ class ActiveSessionViewModelTest {
         verify(exactly = 1) { workScheduler.cancelScheduleChecks() }
     }
 
+    @Test
+    fun `scheduledOccurrenceEndMillis computes end epoch for same-day and overnight windows`() {
+        val viewModel = createViewModel()
+        val zone = java.time.ZoneId.systemDefault()
+        val monday = java.time.LocalDate.of(2026, 12, 7) // Monday (weekday=1)
+
+        val sameDay = com.focuslock.data.local.entity.ScheduleWindowEntity(
+            id = 1L, weekday = 1, startMinutes = 9 * 60, endMinutes = 17 * 60
+        )
+        val sameDayStart = monday.atTime(9, 0).atZone(zone).toInstant().toEpochMilli()
+        val sameDayExpectedEnd = monday.atTime(17, 0).atZone(zone).toInstant().toEpochMilli()
+        assertEquals(
+            sameDayExpectedEnd,
+            viewModel.scheduledOccurrenceEndMillis(com.focuslock.domain.usecase.NextScheduleStart(sameDay, sameDayStart))
+        )
+
+        val overnight = com.focuslock.data.local.entity.ScheduleWindowEntity(
+            id = 2L, weekday = 1, startMinutes = 22 * 60, endMinutes = 6 * 60
+        )
+        val overnightStart = monday.atTime(22, 0).atZone(zone).toInstant().toEpochMilli()
+        val overnightExpectedEnd = monday.plusDays(1).atTime(6, 0).atZone(zone).toInstant().toEpochMilli()
+        assertEquals(
+            overnightExpectedEnd,
+            viewModel.scheduledOccurrenceEndMillis(com.focuslock.domain.usecase.NextScheduleStart(overnight, overnightStart))
+        )
+    }
+
+    @Test
+    fun `dueScheduledWindow returns active window and end epoch before nextScheduledWindow`() {
+        val viewModel = createViewModel()
+        val zone = java.time.ZoneId.systemDefault()
+        val monday = java.time.LocalDate.of(2026, 12, 7)
+        val first = com.focuslock.data.local.entity.ScheduleWindowEntity(
+            id = 1L, weekday = 1, startMinutes = 9 * 60, endMinutes = 10 * 60
+        )
+        val adjacent = com.focuslock.data.local.entity.ScheduleWindowEntity(
+            id = 2L, weekday = 1, startMinutes = 10 * 60, endMinutes = 11 * 60
+        )
+        val windows = listOf(first, adjacent)
+
+        val duringAdjacent = monday.atTime(10, 0, 5)
+        val due = viewModel.dueScheduledWindow(windows, duringAdjacent)
+        assertEquals(adjacent, due?.first)
+        assertEquals(monday.atTime(11, 0).atZone(zone).toInstant().toEpochMilli(), due?.second)
+        assertEquals(null, viewModel.dueScheduledWindow(windows, monday.atTime(8, 59)))
+    }
+
     private fun activeSession(id: Long) = Session(
         id = id,
         status = SessionStatus.ACTIVE,

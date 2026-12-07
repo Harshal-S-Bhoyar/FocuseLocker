@@ -95,15 +95,16 @@ class WorkSchedulerTest {
         verify(exactly = 1) { alarmScheduler.scheduleNext(windows, now) }
     }
 
-    @Test
-    fun `scheduleNextWindowAlarm skips the alarm when windows cannot be read`() = runBlocking {
+    @Test(expected = IllegalStateException::class)
+    fun `scheduleNextWindowAlarm propagates error when windows cannot be read`() = runBlocking<Unit> {
         val now = LocalDateTime.of(2026, 11, 25, 9, 30)
         coEvery { scheduleRepository.getWindowsSync() } throws IllegalStateException("db closed")
 
-        val armed = scheduler.scheduleNextWindowAlarm(now)
-
-        org.junit.Assert.assertFalse(armed)
-        verify(exactly = 0) { alarmScheduler.scheduleNext(any(), any()) }
+        try {
+            scheduler.scheduleNextWindowAlarm(now)
+        } finally {
+            verify(exactly = 0) { alarmScheduler.scheduleNext(any(), any()) }
+        }
     }
 
     @Test(expected = kotlinx.coroutines.CancellationException::class)

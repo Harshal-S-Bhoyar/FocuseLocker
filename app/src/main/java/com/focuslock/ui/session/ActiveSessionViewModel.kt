@@ -120,10 +120,26 @@ class ActiveSessionViewModel @Inject constructor(
                 initialValue = emptyList()
             )
 
+    fun dueScheduledWindow(
+        windows: List<ScheduleWindowEntity>,
+        now: LocalDateTime = LocalDateTime.now()
+    ): Pair<ScheduleWindowEntity, Long>? {
+        val due = scheduleEngine.dueWindow(windows, now.dayOfWeek.value, now.hour * 60 + now.minute)
+            ?: return null
+        return due to scheduleEngine.endEpochMillis(due, now)
+    }
+
     fun nextScheduledWindow(
         windows: List<ScheduleWindowEntity>,
         now: LocalDateTime = LocalDateTime.now()
     ): NextScheduleStart? = scheduleEngine.nextWindowStart(windows, now)
+
+    fun scheduledOccurrenceEndMillis(occurrence: NextScheduleStart): Long {
+        val startLocal = java.time.Instant.ofEpochMilli(occurrence.startEpochMillis)
+            .atZone(java.time.ZoneId.systemDefault())
+            .toLocalDateTime()
+        return scheduleEngine.endEpochMillis(occurrence.window, startLocal)
+    }
 
     fun formatScheduleWindow(window: ScheduleWindowEntity): String {
         val day = DayOfWeek.of(window.weekday).getDisplayName(TextStyle.FULL, Locale.getDefault())

@@ -43,12 +43,14 @@ class ScheduleCheckWorker @AssistedInject constructor(
         @Volatile internal var lastLiveWinsAtMillis: Long = 0L
         @Volatile internal var lastPermissionEnforcementKey: String? = null
         @Volatile internal var clockMillis: () -> Long = { System.currentTimeMillis() }
+        @Volatile internal var clockDateTime: () -> LocalDateTime = { LocalDateTime.now() }
 
         internal fun resetBackoffForTest() {
             lastLiveWinsKey = null
             lastLiveWinsAtMillis = 0L
             lastPermissionEnforcementKey = null
             clockMillis = { System.currentTimeMillis() }
+            clockDateTime = { LocalDateTime.now() }
         }
     }
 
@@ -61,7 +63,7 @@ class ScheduleCheckWorker @AssistedInject constructor(
             return@withContext Result.failure()
         }
         try {
-            val passed = runCheck(LocalDateTime.now()) { LocalDateTime.now() }
+            val passed = runCheck(clockDateTime(), clockDateTime)
             if (passed) Result.success() else Result.retry()
         } catch (e: CancellationException) {
             throw e

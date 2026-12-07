@@ -300,8 +300,12 @@ private fun ScheduledWindowCountdown(
     viewModel: ActiveSessionViewModel
 ) {
     var refreshTick by remember { mutableIntStateOf(0) }
-    val nextStart = remember(windows, refreshTick) { viewModel.nextScheduledWindow(windows) }
-    if (nextStart == null) {
+    val dueNow = remember(windows, refreshTick) { viewModel.dueScheduledWindow(windows) }
+    val nextStart = remember(windows, refreshTick, dueNow) {
+        if (dueNow == null) viewModel.nextScheduledWindow(windows) else null
+    }
+    val displayWindow = dueNow?.first ?: nextStart?.window
+    if (displayWindow == null) {
         Text(
             text = stringResource(R.string.active_session_no_windows),
             style = MaterialTheme.typography.titleLarge,
@@ -312,18 +316,26 @@ private fun ScheduledWindowCountdown(
         return
     }
 
-    var remainingMillis by remember(nextStart.startEpochMillis) {
-        mutableLongStateOf(maxOf(0L, nextStart.startEpochMillis - System.currentTimeMillis()))
+    var remainingMillis by remember(dueNow?.second, nextStart?.startEpochMillis) {
+        mutableLongStateOf(
+            if (dueNow != null) 0L
+            else maxOf(0L, nextStart!!.startEpochMillis - System.currentTimeMillis())
+        )
     }
 
-    LaunchedEffect(nextStart.startEpochMillis) {
-        while (isActive && remainingMillis > 0L) {
-            delay(1000L)
-            remainingMillis = maxOf(0L, nextStart.startEpochMillis - System.currentTimeMillis())
+    LaunchedEffect(dueNow?.second, nextStart?.startEpochMillis) {
+        if (dueNow == null && nextStart != null) {
+            while (isActive && remainingMillis > 0L) {
+                delay(1000L)
+                remainingMillis = maxOf(0L, nextStart.startEpochMillis - System.currentTimeMillis())
+            }
         }
-        while (isActive) {
+        val endEpochMillis = dueNow?.second ?: viewModel.scheduledOccurrenceEndMillis(nextStart!!)
+        while (isActive && System.currentTimeMillis() < endEpochMillis) {
             viewModel.triggerScheduleCheck()
             delay(5_000L)
+        }
+        if (isActive) {
             refreshTick++
         }
     }
@@ -339,7 +351,7 @@ private fun ScheduledWindowCountdown(
     Text(
         text = stringResource(
             R.string.active_session_next_window_at,
-            viewModel.formatScheduleWindow(nextStart.window)
+            viewModel.formatScheduleWindow(displayWindow)
         ),
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,

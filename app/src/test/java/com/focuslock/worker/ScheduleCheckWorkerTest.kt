@@ -482,10 +482,11 @@ class ScheduleCheckWorkerTest {
 
     @Test
     fun `doWork retries when activateSessionUseCase returns Failed`() = runBlocking {
-        val now = LocalDateTime.now()
+        val fixedNow = monday2100
+        ScheduleCheckWorker.clockDateTime = { fixedNow }
         val alwaysWindow = ScheduleWindowEntity(
             id = 99L,
-            weekday = now.dayOfWeek.value,
+            weekday = fixedNow.dayOfWeek.value,
             startMinutes = 0,
             endMinutes = 1439
         )
